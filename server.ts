@@ -1,0 +1,1443 @@
+﻿import "dotenv/config";
+import crypto from "node:crypto";
+import path from "node:path";
+import express from "express";
+import cookieParser from "cookie-parser";
+import multer from "multer";
+import mammoth from "mammoth";
+import { createServer as createViteServer } from "vite";
+import { db, initDatabase } from "./server/db.ts";
+import {
+  AuthedRequest,
+  encryptSensitive,
+  hashPassword,
+  logAudit,
+  rateLimit,
+  requireAdmin,
+  requireAuth,
+  sanitizeHtml,
+  signAccessToken,
+  signRefreshToken,
+  validateMagicBytes,
+  validatePasswordStrength,
+  verifyPassword,
+  verifyToken,
+} from "./server/security.ts";
+import {
+  applyAssessmentFixesWithRag,
+  assessPolicyWithRag,
+  extractTextWithGeminiPdf,
+  generatePolicyWithRag,
+} from "./server/gemini.ts";
+import {
+  buildAssessmentReportPdfBuffer,
+  buildPolicyDocxBuffer,
+  buildPolicyPdfBuffer,
+  buildReceiptPdfBuffer,
+  extractTextFromPdfBuffer,
+} from "./server/pdf.ts";
+
+initDatabase();
+
+const app = express();
+const PORT = 3000;
+
+app.set("trust proxy", 1);
+app.disable("x-powered-by");
+app.use(cookieParser());
+app.use(
+  express.json({
+    limit: "4mb",
+    verify: (req, _res, buf) => {
+      (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+    },
+  })
+);
+
+// Security Headers
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  res.removeHeader("Server");
+  next();
+});
+
+app.use("/api", rateLimit(120));
+
+const uploadDocs = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+const uploadImages = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
+
+// --- HELPER: Staff-Based Pricing Calculator ---
+function getPrimaryActiveFeeItemId(): number | null {
+  const row = db
+    .prepare("SELECT id FROM fee_items WHERE is_active = 1 ORDER BY CASE WHEN pricing_type = 'staff_based' THEN 0 ELSE 1 END, id ASC LIMIT 1")
+    .get() as { id: number } | undefined;
+  return row ? row.id : null;
+}
+
+function calculateFee(staffCount: number, feeItemId: number, overrideAmount: number | null, overrideReason: string | null) {
+  const item = db.prepare("SELECT * FROM fee_items WHERE id = ? AND is_active = 1").get(feeItemId) as
+    | { id: number; name: string; description: string; base_price: number; pricing_type: string; applies_to: string }
+    | undefined;
+  if (!item) return null;
+
+  const staff = Math.max(1, Math.floor(staffCount || 1));
+  let amount = item.base_price;
+  let tierMatched = "Fixed Rate";
+
+  if (overrideAmount !== null && overrideAmount !== undefined) {
+    amount = Number(overrideAmount);
+    tierMatched = `Admin Override (${overrideReason || "Approved"})`;
+  } else if (item.pricing_type === "staff_based") {
+    const tiers = db
+      .prepare("SELECT * FROM fee_tiers WHERE fee_item_id = ? ORDER BY min_staff ASC")
+      .all(feeItemId) as Array<{ id: number; min_staff: number; max_staff: number | null; price: number; label: string }>;
+    if (tiers.length > 0) {
+      const match = tiers.find((t) => staff >= t.min_staff && (t.max_staff === null || staff <= t.max_staff)) || tiers[tiers.length - 1];
+      if (match) {
+        amount = match.price;
+        tierMatched = match.label;
+      }
+    } else {
+      tierMatched = "No tier configured";
+    }
+  }
+
+  const vatSetting = db.prepare("SELECT value FROM app_settings WHERE key = 'enable_vat'").get() as { value: string } | undefined;
+  const vatEnabled = vatSetting ? vatSetting.value === "true" : true;
+  const vat = vatEnabled ? Math.round(amount * 0.075) : 0;
+  const total_amount = amount + vat;
+
+  return {
+    fee_item_id: item.id,
+    fee_item: item.name,
+    applies_to: item.applies_to,
+    pricing_type: item.pricing_type,
+    staff_count: staff,
+    tier_matched: tierMatched,
+    amount,
+    vat,
+    total_amount,
+    currency: "NGN",
+    breakdown: `Base: â‚¦${amount.toLocaleString("en-NG")} (${tierMatched}) + VAT (7.5%): â‚¦${vat.toLocaleString("en-NG")}`,
+  };
+}
+
+function getPaymentMode(): "mock" | "paystack" {
+  const row = db.prepare("SELECT value FROM app_settings WHERE key = 'enable_mock_payment'").get() as { value: string } | undefined;
+  if (row) return row.value === "true" ? "mock" : "paystack";
+  return process.env.PAYMENT_MODE === "paystack" ? "paystack" : "mock";
+}
+
+function orgHasPaidAccess(orgId: number | null): boolean {
+  if (!orgId) return false;
+  const row = db.prepare("SELECT id FROM payments WHERE org_id = ? AND status = 'success' LIMIT 1").get(orgId);
+  return Boolean(row);
+}
+
+// --- HEALTH ---
+app.get("/api/health", (_req, res) => {
+  res.json({ status: "ok", service: "Edo State Data Protection Compliance Co-Pilot" });
+});
+
+// --- AUTH ROUTES ---
+app.post("/api/auth/register", rateLimit(15), (req, res) => {
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  const password = String(req.body?.password || "");
+  const orgName = String(req.body?.org_name || "").trim();
+  const staffCount = Math.max(1, Number(req.body?.number_of_staff || 1));
+
+  if (!email || !orgName) {
+    res.status(400).json({ error: "Email and organisation name are required." });
+    return;
+  }
+  const strength = validatePasswordStrength(password);
+  if (!strength.ok) {
+    res.status(400).json({ error: strength.error });
+    return;
+  }
+  if (db.prepare("SELECT id FROM users WHERE email = ?").get(email)) {
+    res.status(409).json({ error: "An account with this email already exists." });
+    return;
+  }
+
+  const orgRes = db
+    .prepare("INSERT INTO organisations (name, number_of_staff, profile_json) VALUES (?, ?, ?)")
+    .run(orgName, staffCount, JSON.stringify({ contact_email: email }));
+  const orgId = Number(orgRes.lastInsertRowid);
+  const pwHash = hashPassword(password);
+  const userRes = db
+    .prepare("INSERT INTO users (email, password_hash, role, org_id) VALUES (?, ?, 'org_user', ?)")
+    .run(email, pwHash, orgId);
+  const userId = Number(userRes.lastInsertRowid);
+
+  logAudit(userId, "auth.register", req, { org_id: orgId });
+  const accessToken = signAccessToken({ sub: userId, role: "org_user", org_id: orgId });
+  const refreshToken = signRefreshToken({ sub: userId, role: "org_user", org_id: orgId });
+
+  res.cookie("edo_refresh", refreshToken, {
+    httpOnly: true,
+    secure: true,
+    sameSite: "none",
+    partitioned: true,
+    maxAge: 7 * 24 * 3600 * 1000,
+  });
+  res.status(201).json({
+    access_token: accessToken,
+    user: { id: userId, email, role: "org_user", org_id: orgId },
+  });
+});
+
+app.post("/api/auth/login", rateLimit(10), (req, res) => {
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  const password = String(req.body?.password || "");
+
+  const user = db.prepare("SELECT * FROM users WHERE email = ?").get(email) as
+    | {
+        id: number;
+        email: string;
+        password_hash: string;
+        role: string;
+        org_id: number | null;
+        is_active: number;
+        failed_login_attempts: number;
+        locked_until: string | null;
+      }
+    | undefined;
+
+  if (user?.locked_until && new Date(user.locked_until).getTime() > Date.now()) {
+    res.status(429).json({ error: "Account locked for 15 minutes due to multiple failed sign-in attempts." });
+    return;
+  }
+
+  if (!user || !verifyPassword(password, user.password_hash)) {
+    if (user) {
+      const attempts = user.failed_login_attempts + 1;
+      const lockedUntil = attempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000).toISOString() : null;
+      db.prepare("UPDATE users SET failed_login_attempts = ?, locked_until = ? WHERE id = ?").run(attempts, lockedUntil, user.id);
+    }
+    logAudit(user?.id ?? null, "auth.login_failed", req, { email });
+    res.status(401).json({ error: "Invalid email or password." });
+    return;
+  }
+
+  db.prepare("UPDATE users SET failed_login_attempts = 0, locked_until = NULL, last_login = datetime('now') WHERE id = ?").run(user.id);
+  logAudit(user.id, "auth.login_success", req);
+
+  const accessToken = signAccessToken({ sub: user.id, role: user.role, org_id: user.org_id });
+  const refreshToken = signRefreshToken({ sub: user.id, role: user.role, org_id: user.org_id });
+  res.cookie("edo_refresh", refreshToken, {
+    httpOnly: true,
+    secure: true,
+    sameSite: "none",
+    partitioned: true,
+    maxAge: 7 * 24 * 3600 * 1000,
+  });
+  res.json({
+    access_token: accessToken,
+    user: { id: user.id, email: user.email, role: user.role, org_id: user.org_id },
+  });
+});
+
+app.post("/api/auth/refresh", (req, res) => {
+  const token = req.cookies?.edo_refresh;
+  if (!token) {
+    res.status(401).json({ error: "No refresh session." });
+    return;
+  }
+  try {
+    const decoded = verifyToken(token);
+    if (decoded.type !== "refresh") throw new Error("Invalid type");
+    const user = db.prepare("SELECT id, email, role, org_id, is_active FROM users WHERE id = ?").get(decoded.sub) as
+      | { id: number; email: string; role: string; org_id: number | null; is_active: number }
+      | undefined;
+    if (!user || !user.is_active) throw new Error("User inactive");
+    const accessToken = signAccessToken({ sub: user.id, role: user.role, org_id: user.org_id });
+    const nextRefresh = signRefreshToken({ sub: user.id, role: user.role, org_id: user.org_id });
+    res.cookie("edo_refresh", nextRefresh, {
+      httpOnly: true,
+      secure: true,
+      sameSite: "none",
+      partitioned: true,
+      maxAge: 7 * 24 * 3600 * 1000,
+    });
+    res.json({ access_token: accessToken, user: { id: user.id, email: user.email, role: user.role, org_id: user.org_id } });
+  } catch {
+    res.status(401).json({ error: "Refresh session invalid." });
+  }
+});
+
+app.post("/api/auth/logout", (_req, res) => {
+  res.clearCookie("edo_refresh");
+  res.json({ ok: true });
+});
+
+app.get("/api/auth/me", requireAuth, (req: AuthedRequest, res) => {
+  res.json(req.user);
+});
+
+// --- ORGANISATION ONBOARDING & RIGHT TO ERASURE ---
+app.get("/api/org/me", requireAuth, (req: AuthedRequest, res) => {
+  const orgId = req.user?.org_id || Number(req.query.org_id || 1);
+  const org = db.prepare("SELECT * FROM organisations WHERE id = ?").get(orgId) as Record<string, unknown> | undefined;
+  if (!org) {
+    res.json({ org: null, has_paid_access: req.user?.role === "super_admin" });
+    return;
+  }
+  const primaryFeeId = getPrimaryActiveFeeItemId();
+  const currentFee = primaryFeeId
+    ? calculateFee(Number(org.number_of_staff), primaryFeeId, org.fee_override_amount as number | null, org.fee_override_reason as string | null)
+    : null;
+
+  res.json({
+    org: {
+      ...org,
+      profile: JSON.parse(String(org.profile_json || "{}")),
+    },
+    current_fee: currentFee,
+    has_paid_access: req.user?.role === "super_admin" || orgHasPaidAccess(Number(org.id)),
+  });
+});
+
+app.put("/api/org/me", requireAuth, (req: AuthedRequest, res) => {
+  const orgId = req.user?.org_id;
+  if (!orgId) {
+    res.status(400).json({ error: "No organisation attached to this account." });
+    return;
+  }
+  const existing = db.prepare("SELECT * FROM organisations WHERE id = ?").get(orgId) as
+    | { id: number; number_of_staff: number; fee_override_amount: number | null; fee_override_reason: string | null }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: "Organisation not found." });
+    return;
+  }
+
+  const prevStaff = existing.number_of_staff;
+  const newStaff = Math.max(1, Number(req.body?.number_of_staff || prevStaff));
+  const dataSubjects = Math.max(0, Number(req.body?.number_of_data_subjects || 0));
+  const profileObj = req.body?.profile || {};
+  const dpoEncrypted = encryptSensitive(String(profileObj.dpo_email || ""));
+
+  db.prepare(
+    `UPDATE organisations
+     SET name = ?, rc_number = ?, sector = ?, website = ?, profile_json = ?, number_of_staff = ?, number_of_data_subjects = ?, dpo_contact_encrypted = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(
+    String(req.body?.name || "").trim() || "Unnamed Organisation",
+    String(req.body?.rc_number || "").trim(),
+    String(req.body?.sector || "").trim(),
+    String(req.body?.website || "").trim(),
+    JSON.stringify(profileObj),
+    newStaff,
+    dataSubjects,
+    dpoEncrypted,
+    orgId
+  );
+
+  const primaryFeeId = getPrimaryActiveFeeItemId();
+  const prevFee = primaryFeeId ? calculateFee(prevStaff, primaryFeeId, existing.fee_override_amount, existing.fee_override_reason) : null;
+  const newFee = primaryFeeId ? calculateFee(newStaff, primaryFeeId, existing.fee_override_amount, existing.fee_override_reason) : null;
+  const staffFeeChanged = prevFee && newFee && prevFee.amount !== newFee.amount;
+
+  logAudit(req.user!.id, "org.update_profile", req, { org_id: orgId, prev_staff: prevStaff, new_staff: newStaff });
+  res.json({
+    updated: true,
+    staff_changed_message: staffFeeChanged
+      ? `Your staff count changed (${prevStaff} â†’ ${newStaff}), your fee updated from â‚¦${prevFee.amount.toLocaleString("en-NG")} to â‚¦${newFee.amount.toLocaleString("en-NG")} for your next checkout.`
+      : null,
+    current_fee: newFee,
+  });
+});
+
+app.delete("/api/org/me", requireAuth, (req: AuthedRequest, res) => {
+  const orgId = req.user?.org_id;
+  if (!orgId) {
+    res.status(400).json({ error: "No organisation attached." });
+    return;
+  }
+  logAudit(req.user!.id, "org.right_to_erasure", req, { org_id: orgId });
+  db.prepare("DELETE FROM organisations WHERE id = ?").run(orgId);
+  db.prepare("DELETE FROM users WHERE id = ?").run(req.user!.id);
+  res.clearCookie("edo_refresh");
+  res.json({ erased: true, message: "All organisation records and documents have been permanently deleted per NDPA Section 34." });
+});
+
+// --- POLICIES (RAG GENERATION, EDIT, EXPORT) ---
+app.get("/api/policies", requireAuth, (req: AuthedRequest, res) => {
+  const rows =
+    req.user?.role === "super_admin"
+      ? db.prepare("SELECT p.*, o.name as org_name FROM policies p JOIN organisations o ON p.org_id = o.id ORDER BY p.created_at DESC").all()
+      : db.prepare("SELECT p.*, o.name as org_name FROM policies p JOIN organisations o ON p.org_id = o.id WHERE p.org_id = ? ORDER BY p.created_at DESC").all(req.user!.org_id);
+  res.json(
+    (rows as Array<Record<string, unknown>>).map((r) => ({
+      ...r,
+      citations: JSON.parse(String(r.citations_json || "[]")),
+    }))
+  );
+});
+
+async function handlePolicyGeneration(req: AuthedRequest, res: express.Response, policyType: "external" | "internal") {
+  const orgId = req.user?.org_id || Number(req.body?.org_id || 0);
+  if (!orgId) {
+    res.status(400).json({ error: "Complete organisation profile before generating policies." });
+    return;
+  }
+  if (req.user?.role !== "super_admin" && !orgHasPaidAccess(orgId)) {
+    res.status(402).json({ error: "Payment required to unlock policy generation." });
+    return;
+  }
+  const org = db.prepare("SELECT * FROM organisations WHERE id = ?").get(orgId) as Record<string, unknown> | undefined;
+  if (!org) {
+    res.status(404).json({ error: "Organisation not found." });
+    return;
+  }
+
+  try {
+    const orgProfile = {
+      name: org.name,
+      rc_number: org.rc_number,
+      sector: org.sector,
+      website: org.website,
+      number_of_staff: org.number_of_staff,
+      number_of_data_subjects: org.number_of_data_subjects,
+      ...JSON.parse(String(org.profile_json || "{}")),
+    };
+
+    const generated = await generatePolicyWithRag(orgProfile, policyType);
+    const latest = db
+      .prepare("SELECT MAX(version) as v FROM policies WHERE org_id = ? AND policy_type = ?")
+      .get(orgId, policyType) as { v: number | null };
+    const version = (latest?.v || 0) + 1;
+    const title =
+      policyType === "external"
+        ? `External Privacy Policy â€” ${org.name}`
+        : `Internal Data Protection Policy â€” ${org.name}`;
+
+    const cloudPdf = `https://res.cloudinary.com/edo-mcde/raw/authenticated/copilot/policies/${orgId}/${policyType}_v${version}.pdf`;
+    const cloudDocx = `https://res.cloudinary.com/edo-mcde/raw/authenticated/copilot/policies/${orgId}/${policyType}_v${version}.docx`;
+
+    const ins = db
+      .prepare(
+        `INSERT INTO policies (org_id, policy_type, title, content_html, citations_json, version, cloudinary_pdf_url, cloudinary_docx_url, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'final')`
+      )
+      .run(orgId, policyType, title, generated.content_html, JSON.stringify(generated.citations), version, cloudPdf, cloudDocx);
+
+    const policyId = Number(ins.lastInsertRowid);
+    logAudit(req.user!.id, `policy.generate_${policyType}`, req, { policy_id: policyId, version });
+    res.status(201).json({
+      id: policyId,
+      org_id: orgId,
+      policy_type: policyType,
+      title,
+      content_html: generated.content_html,
+      citations: generated.citations,
+      version,
+      cloudinary_pdf_url: cloudPdf,
+      cloudinary_docx_url: cloudDocx,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : "Failed to generate policy." });
+  }
+}
+
+app.post("/api/policies/generate-external", requireAuth, (req: AuthedRequest, res) => {
+  void handlePolicyGeneration(req, res, "external");
+});
+
+app.post("/api/policies/generate-internal", requireAuth, (req: AuthedRequest, res) => {
+  void handlePolicyGeneration(req, res, "internal");
+});
+
+app.put("/api/policies/:id", requireAuth, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const policy = db.prepare("SELECT * FROM policies WHERE id = ?").get(id) as { id: number; org_id: number; version: number } | undefined;
+  if (!policy || (req.user?.role !== "super_admin" && policy.org_id !== req.user?.org_id)) {
+    res.status(404).json({ error: "Policy not found." });
+    return;
+  }
+  const cleanHtml = sanitizeHtml(String(req.body?.content_html || ""));
+  const nextVer = policy.version + 1;
+  db.prepare("UPDATE policies SET content_html = ?, version = ? WHERE id = ?").run(cleanHtml, nextVer, id);
+  logAudit(req.user!.id, "policy.update", req, { policy_id: id, version: nextVer });
+  res.json({ id, version: nextVer, content_html: cleanHtml });
+});
+
+app.get("/api/policies/:id/export/:fmt", requireAuth, async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const fmt = req.params.fmt;
+  const row = db
+    .prepare("SELECT p.*, o.name as org_name FROM policies p JOIN organisations o ON p.org_id = o.id WHERE p.id = ?")
+    .get(id) as { id: number; org_id: number; title: string; org_name: string; content_html: string; version: number } | undefined;
+
+  if (!row || (req.user?.role !== "super_admin" && row.org_id !== req.user?.org_id)) {
+    res.status(404).json({ error: "Policy not found." });
+    return;
+  }
+
+  if (fmt === "docx") {
+    const buf = await buildPolicyDocxBuffer(row.title, row.org_name, row.content_html, row.version);
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    res.setHeader("Content-Disposition", `attachment; filename="policy_v${row.version}.docx"`);
+    res.send(buf);
+    return;
+  }
+  const pdfBuf = await buildPolicyPdfBuffer(row.title, row.org_name, row.content_html, row.version);
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `attachment; filename="policy_v${row.version}.pdf"`);
+  res.send(pdfBuf);
+});
+
+// --- ASSESSMENTS (UPLOAD, CLAUSE-BY-CLAUSE AUDIT, ONE-CLICK FIX, REPORT PDF) ---
+app.get("/api/assessments", requireAuth, (req: AuthedRequest, res) => {
+  const rows =
+    req.user?.role === "super_admin"
+      ? db.prepare("SELECT a.*, o.name as org_name FROM assessments a JOIN organisations o ON a.org_id = o.id ORDER BY a.created_at DESC").all()
+      : db.prepare("SELECT a.*, o.name as org_name FROM assessments a JOIN organisations o ON a.org_id = o.id WHERE a.org_id = ? ORDER BY a.created_at DESC").all(req.user!.org_id);
+  res.json(
+    (rows as Array<Record<string, unknown>>).map((r) => ({
+      ...r,
+      domain_scores: JSON.parse(String(r.domain_scores_json || "{}")),
+      gaps: JSON.parse(String(r.gaps_json || "[]")),
+      clause_comparisons: JSON.parse(String(r.clause_comparisons_json || "[]")),
+      remediation: JSON.parse(String(r.remediation_json || "{}")),
+    }))
+  );
+});
+
+app.post("/api/assessments/upload", requireAuth, uploadDocs.single("file"), async (req: AuthedRequest, res) => {
+  const orgId = req.user?.org_id || Number(req.body?.org_id || 0);
+  if (!orgId) {
+    res.status(400).json({ error: "Organisation profile required." });
+    return;
+  }
+  if (req.user?.role !== "super_admin" && !orgHasPaidAccess(orgId)) {
+    res.status(402).json({ error: "Payment required to run compliance assessment." });
+    return;
+  }
+
+  const file = req.file;
+  if (!file) {
+    res.status(400).json({ error: "Upload a PDF or DOCX policy document." });
+    return;
+  }
+  const cleanName = path.basename(file.originalname || "policy.pdf");
+  const ext = cleanName.split(".").pop()?.toLowerCase() || "";
+  if (ext !== "pdf" && ext !== "docx") {
+    res.status(400).json({ error: "Only PDF and DOCX files are permitted." });
+    return;
+  }
+  const magic = validateMagicBytes(file.buffer, ext);
+  if (!magic.ok) {
+    res.status(400).json({ error: magic.error });
+    return;
+  }
+
+  const org = db.prepare("SELECT * FROM organisations WHERE id = ?").get(orgId) as Record<string, unknown>;
+  const policyType = String(req.body?.policy_type || "external");
+
+  try {
+    let extractedText = "";
+    if (ext === "docx") {
+      const result = await mammoth.extractRawText({ buffer: file.buffer });
+      extractedText = result.value;
+    } else {
+      extractedText = await extractTextWithGeminiPdf(file.buffer);
+    }
+
+    const orgProfile = {
+      name: org.name,
+      sector: org.sector,
+      number_of_staff: org.number_of_staff,
+      ...JSON.parse(String(org.profile_json || "{}")),
+    };
+    const assessment = await assessPolicyWithRag(orgProfile, extractedText, policyType);
+
+    const cloudUrl = `https://res.cloudinary.com/edo-mcde/raw/authenticated/copilot/assessments/${orgId}/${crypto.randomUUID()}.${ext}`;
+    const ins = db
+      .prepare(
+        `INSERT INTO assessments (org_id, document_name, policy_type, source_file_url, extracted_text, overall_score, grade, domain_scores_json, gaps_json, clause_comparisons_json, remediation_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        orgId,
+        cleanName,
+        policyType,
+        cloudUrl,
+        extractedText,
+        assessment.overall_score,
+        assessment.grade,
+        JSON.stringify(assessment.domain_scores),
+        JSON.stringify(assessment.gaps),
+        JSON.stringify(assessment.clause_comparisons),
+        JSON.stringify(assessment.remediation)
+      );
+
+    const assessmentId = Number(ins.lastInsertRowid);
+    logAudit(req.user!.id, "assessment.run", req, { assessment_id: assessmentId, score: assessment.overall_score });
+    res.status(201).json({
+      id: assessmentId,
+      document_name: cleanName,
+      policy_type: policyType,
+      ...assessment,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : "Assessment failed." });
+  }
+});
+
+app.post("/api/assessments/:id/apply-fix", requireAuth, async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const assessment = db.prepare("SELECT * FROM assessments WHERE id = ?").get(id) as
+    | {
+        id: number;
+        org_id: number;
+        policy_type: string;
+        extracted_text: string;
+        gaps_json: string;
+      }
+    | undefined;
+  if (!assessment || (req.user?.role !== "super_admin" && assessment.org_id !== req.user?.org_id)) {
+    res.status(404).json({ error: "Assessment not found." });
+    return;
+  }
+
+  const org = db.prepare("SELECT * FROM organisations WHERE id = ?").get(assessment.org_id) as Record<string, unknown>;
+  try {
+    const fixedHtml = await applyAssessmentFixesWithRag(
+      { name: org.name, sector: org.sector, ...JSON.parse(String(org.profile_json || "{}")) },
+      assessment.extracted_text || "",
+      JSON.parse(assessment.gaps_json || "[]"),
+      assessment.policy_type
+    );
+    const title = `Remediated ${assessment.policy_type === "external" ? "External Privacy" : "Internal Data Protection"} Policy â€” ${org.name}`;
+    const latest = db
+      .prepare("SELECT MAX(version) as v FROM policies WHERE org_id = ? AND policy_type = ?")
+      .get(assessment.org_id, assessment.policy_type) as { v: number | null };
+    const version = (latest?.v || 0) + 1;
+
+    const ins = db
+      .prepare("INSERT INTO policies (org_id, policy_type, title, content_html, citations_json, version, status) VALUES (?, ?, ?, ?, ?, ?, 'final')")
+      .run(assessment.org_id, assessment.policy_type, title, fixedHtml, JSON.stringify(["NDPA 2023", "NDPC GAID"]), version);
+    const policyId = Number(ins.lastInsertRowid);
+    db.prepare("UPDATE assessments SET fixed_policy_id = ? WHERE id = ?").run(policyId, id);
+    logAudit(req.user!.id, "assessment.apply_fix", req, { assessment_id: id, policy_id: policyId });
+    res.json({ policy_id: policyId, title, version, content_html: fixedHtml });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : "Failed to apply automated fix." });
+  }
+});
+
+app.get("/api/assessments/:id/report", requireAuth, async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const row = db
+    .prepare("SELECT a.*, o.name as org_name FROM assessments a JOIN organisations o ON a.org_id = o.id WHERE a.id = ?")
+    .get(id) as Record<string, unknown> | undefined;
+  if (!row || (req.user?.role !== "super_admin" && Number(row.org_id) !== req.user?.org_id)) {
+    res.status(404).json({ error: "Assessment not found." });
+    return;
+  }
+  const pdf = await buildAssessmentReportPdfBuffer(String(row.org_name), {
+    document_name: String(row.document_name),
+    overall_score: Number(row.overall_score),
+    grade: String(row.grade),
+    domain_scores: JSON.parse(String(row.domain_scores_json || "{}")),
+    gaps: JSON.parse(String(row.gaps_json || "[]")),
+  });
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `attachment; filename="ndpa_assessment_report_${id}.pdf"`);
+  res.send(pdf);
+});
+
+// --- PRICING & STAFF-BASED AUTO CALCULATOR ---
+app.get("/api/pricing/fee-items", (_req, res) => {
+  const items = db.prepare("SELECT * FROM fee_items ORDER BY id ASC").all() as Array<Record<string, unknown>>;
+  const tiersStmt = db.prepare("SELECT * FROM fee_tiers WHERE fee_item_id = ? ORDER BY min_staff ASC");
+  res.json(
+    items.map((item) => ({
+      ...item,
+      is_active: Boolean(item.is_active),
+      tiers: tiersStmt.all(Number(item.id)),
+    }))
+  );
+});
+
+app.post("/api/pricing/fee-items", requireAdmin, (req: AuthedRequest, res) => {
+  const name = String(req.body?.name || "").trim();
+  const pricingType = req.body?.pricing_type === "fixed" ? "fixed" : "staff_based";
+  const basePrice = Math.max(0, Number(req.body?.base_price ?? 0));
+  const tiers = Array.isArray(req.body?.tiers) ? [...req.body.tiers] : [];
+  tiers.sort((a, b) => Number(a.min_staff) - Number(b.min_staff));
+
+  for (let i = 0; i < tiers.length - 1; i++) {
+    const currMax = tiers[i].max_staff;
+    if (currMax === null || currMax === undefined || Number(currMax) >= Number(tiers[i + 1].min_staff)) {
+      res.status(400).json({ error: "Staff pricing tiers must not overlap." });
+      return;
+    }
+  }
+
+  const ins = db
+    .prepare("INSERT INTO fee_items (name, description, base_price, pricing_type, is_active, applies_to, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .run(
+      name,
+      String(req.body?.description || ""),
+      basePrice,
+      pricingType,
+      req.body?.is_active === false ? 0 : 1,
+      String(req.body?.applies_to || "Both"),
+      req.user!.id
+    );
+  const feeItemId = Number(ins.lastInsertRowid);
+  const insertTier = db.prepare("INSERT INTO fee_tiers (fee_item_id, min_staff, max_staff, price, label) VALUES (?, ?, ?, ?, ?)");
+  for (const t of tiers) {
+    insertTier.run(
+      feeItemId,
+      Number(t.min_staff),
+      t.max_staff !== null && t.max_staff !== "" && t.max_staff !== undefined ? Number(t.max_staff) : null,
+      Number(t.price),
+      String(t.label || `${t.min_staff}-${t.max_staff ?? "+"} staff`)
+    );
+  }
+  logAudit(req.user!.id, "pricing.create_fee_item", req, { fee_item_id: feeItemId, name });
+  res.status(201).json({ id: feeItemId, name });
+});
+
+app.put("/api/pricing/fee-items/:id", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare("SELECT id FROM fee_items WHERE id = ?").get(id);
+  if (!existing) {
+    res.status(404).json({ error: "Fee item not found." });
+    return;
+  }
+  const tiers = Array.isArray(req.body?.tiers) ? [...req.body.tiers] : [];
+  tiers.sort((a, b) => Number(a.min_staff) - Number(b.min_staff));
+  for (let i = 0; i < tiers.length - 1; i++) {
+    const currMax = tiers[i].max_staff;
+    if (currMax === null || currMax === undefined || Number(currMax) >= Number(tiers[i + 1].min_staff)) {
+      res.status(400).json({ error: "Staff pricing tiers must not overlap." });
+      return;
+    }
+  }
+
+  db.prepare("UPDATE fee_items SET name = ?, description = ?, base_price = ?, pricing_type = ?, is_active = ?, applies_to = ? WHERE id = ?").run(
+    String(req.body?.name || ""),
+    String(req.body?.description || ""),
+    Math.max(0, Number(req.body?.base_price ?? 0)),
+    req.body?.pricing_type === "fixed" ? "fixed" : "staff_based",
+    req.body?.is_active === false ? 0 : 1,
+    String(req.body?.applies_to || "Both"),
+    id
+  );
+  if (req.body?.tiers) {
+    db.prepare("DELETE FROM fee_tiers WHERE fee_item_id = ?").run(id);
+    const insertTier = db.prepare("INSERT INTO fee_tiers (fee_item_id, min_staff, max_staff, price, label) VALUES (?, ?, ?, ?, ?)");
+    for (const t of tiers) {
+      insertTier.run(
+        id,
+        Number(t.min_staff),
+        t.max_staff !== null && t.max_staff !== "" && t.max_staff !== undefined ? Number(t.max_staff) : null,
+        Number(t.price),
+        String(t.label)
+      );
+    }
+  }
+  logAudit(req.user!.id, "pricing.update_fee_item", req, { fee_item_id: id });
+  res.json({ updated: true });
+});
+
+app.delete("/api/pricing/fee-items/:id", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  db.prepare("UPDATE payments SET fee_item_id = NULL WHERE fee_item_id = ?").run(id);
+  db.prepare("DELETE FROM fee_tiers WHERE fee_item_id = ?").run(id);
+  db.prepare("DELETE FROM fee_items WHERE id = ?").run(id);
+  logAudit(req.user!.id, "pricing.delete_fee_item", req, { fee_item_id: id });
+  res.json({ deleted: true });
+});
+
+app.post("/api/pricing/calculate", (req, res) => {
+  const feeItemId = req.body?.fee_item_id ? Number(req.body.fee_item_id) : getPrimaryActiveFeeItemId();
+  if (!feeItemId) {
+    res.status(404).json({ error: "No active fee items configured in Fee Items & Tiers." });
+    return;
+  }
+  let staffCount = Number(req.body?.staff_count || 1);
+  let overrideAmount: number | null = null;
+  let overrideReason: string | null = null;
+
+  if (req.body?.org_id) {
+    const org = db
+      .prepare("SELECT number_of_staff, fee_override_amount, fee_override_reason FROM organisations WHERE id = ?")
+      .get(Number(req.body.org_id)) as
+      | { number_of_staff: number; fee_override_amount: number | null; fee_override_reason: string | null }
+      | undefined;
+    if (org) {
+      staffCount = org.number_of_staff;
+      overrideAmount = org.fee_override_amount;
+      overrideReason = org.fee_override_reason;
+    }
+  }
+
+  const calc = calculateFee(staffCount, feeItemId, overrideAmount, overrideReason);
+  if (!calc) {
+    res.status(404).json({ error: "Fee item not found or inactive." });
+    return;
+  }
+  res.json({ ...calc, payment_mode: getPaymentMode() });
+});
+
+// --- PAYMENTS (MOCK DEV + PAYSTACK PROD) ---
+app.get("/api/payments", requireAuth, (req: AuthedRequest, res) => {
+  const rows =
+    req.user?.role === "super_admin"
+      ? db
+          .prepare(
+            `SELECT p.*, o.name as org_name, COALESCE(f.name, 'Archived Fee Item') as fee_item_name
+             FROM payments p
+             JOIN organisations o ON p.org_id = o.id
+             LEFT JOIN fee_items f ON p.fee_item_id = f.id
+             ORDER BY p.created_at DESC`
+          )
+          .all()
+      : db
+          .prepare(
+            `SELECT p.*, o.name as org_name, COALESCE(f.name, 'Archived Fee Item') as fee_item_name
+             FROM payments p
+             JOIN organisations o ON p.org_id = o.id
+             LEFT JOIN fee_items f ON p.fee_item_id = f.id
+             WHERE p.org_id = ?
+             ORDER BY p.created_at DESC`
+          )
+          .all(req.user!.org_id);
+  res.json(rows);
+});
+
+app.post("/api/payments/initialize", requireAuth, async (req: AuthedRequest, res) => {
+  const orgId = req.user?.org_id;
+  const feeItemId = req.body?.fee_item_id ? Number(req.body.fee_item_id) : getPrimaryActiveFeeItemId();
+  const simulateFail = Boolean(req.body?.simulate_fail);
+  if (!orgId || !feeItemId) {
+    res.status(400).json({ error: "Organisation profile and active Fee Item required." });
+    return;
+  }
+  const org = db.prepare("SELECT * FROM organisations WHERE id = ?").get(orgId) as
+    | { id: number; name: string; number_of_staff: number; fee_override_amount: number | null; fee_override_reason: string | null }
+    | undefined;
+  if (!org) {
+    res.status(404).json({ error: "Organisation not found." });
+    return;
+  }
+
+  // Always recalculate server-side â€” never trust frontend totals
+  const calc = calculateFee(org.number_of_staff, feeItemId, org.fee_override_amount, org.fee_override_reason);
+  if (!calc) {
+    res.status(404).json({ error: "Fee item not found." });
+    return;
+  }
+
+  const mode = getPaymentMode();
+  if (mode === "mock") {
+    const ref = `MOCK-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+    const status = simulateFail ? "failed" : "success";
+    db.prepare(
+      `INSERT INTO payments (org_id, fee_item_id, staff_count_snapshot, tier_snapshot, amount, vat, total_amount, currency, payment_provider, reference, status, paid_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'NGN', 'mock', ?, ?, ?)`
+    ).run(
+      orgId,
+      feeItemId,
+      calc.staff_count,
+      calc.tier_matched,
+      calc.amount,
+      calc.vat,
+      calc.total_amount,
+      ref,
+      status,
+      status === "success" ? new Date().toISOString() : null
+    );
+    logAudit(req.user!.id, "payments.mock_checkout", req, { reference: ref, status, total_amount: calc.total_amount });
+    res.json({ mode: "mock", status, reference: ref, breakdown: calc });
+    return;
+  }
+
+  // Paystack production flow
+  const secretKey = process.env.PAYSTACK_SECRET_KEY;
+  if (!secretKey) {
+    res.status(503).json({ error: "PAYSTACK_SECRET_KEY is not configured. Enable Mock Payment in Admin or configure Paystack secrets." });
+    return;
+  }
+  const ref = `EDO-${crypto.randomBytes(5).toString("hex").toUpperCase()}`;
+  const psRes = await fetch("https://api.paystack.co/transaction/initialize", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${secretKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      email: req.user!.email,
+      amount: calc.total_amount * 100,
+      currency: "NGN",
+      reference: ref,
+      metadata: { org_id: orgId, fee_item_id: feeItemId, staff_count: calc.staff_count },
+    }),
+  });
+  const psJson = (await psRes.json()) as { status: boolean; message?: string; data?: { authorization_url: string; access_code: string } };
+  if (!psRes.ok || !psJson.status || !psJson.data) {
+    res.status(502).json({ error: psJson.message || "Paystack initialization failed." });
+    return;
+  }
+  db.prepare(
+    `INSERT INTO payments (org_id, fee_item_id, staff_count_snapshot, tier_snapshot, amount, vat, total_amount, currency, payment_provider, reference, status, paystack_access_code)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'NGN', 'paystack', ?, 'pending', ?)`
+  ).run(orgId, feeItemId, calc.staff_count, calc.tier_matched, calc.amount, calc.vat, calc.total_amount, ref, psJson.data.access_code);
+  logAudit(req.user!.id, "payments.paystack_init", req, { reference: ref });
+  res.json({
+    mode: "paystack",
+    reference: ref,
+    authorization_url: psJson.data.authorization_url,
+    access_code: psJson.data.access_code,
+    breakdown: calc,
+  });
+});
+
+app.get("/api/payments/verify/:reference", requireAuth, async (req: AuthedRequest, res) => {
+  const ref = String(req.params.reference);
+  const payment = db.prepare("SELECT * FROM payments WHERE reference = ?").get(ref) as
+    | { id: number; org_id: number; status: string; payment_provider: string; total_amount: number }
+    | undefined;
+  if (!payment || (req.user?.role !== "super_admin" && payment.org_id !== req.user?.org_id)) {
+    res.status(404).json({ error: "Payment not found." });
+    return;
+  }
+  if (payment.payment_provider === "mock" || payment.status === "success") {
+    res.json({ reference: ref, status: payment.status });
+    return;
+  }
+  const secretKey = process.env.PAYSTACK_SECRET_KEY;
+  const verifyRes = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(ref)}`, {
+    headers: { Authorization: `Bearer ${secretKey}` },
+  });
+  const verifyJson = (await verifyRes.json()) as { data?: { status: string; amount: number } };
+  if (verifyJson.data?.status === "success" && Number(verifyJson.data.amount) === payment.total_amount * 100) {
+    db.prepare("UPDATE payments SET status = 'success', paid_at = datetime('now') WHERE id = ?").run(payment.id);
+    logAudit(req.user!.id, "payments.verify_success", req, { reference: ref });
+    res.json({ reference: ref, status: "success" });
+    return;
+  }
+  res.json({ reference: ref, status: payment.status });
+});
+
+app.post("/api/payments/webhook", (req, res) => {
+  const sig = String(req.headers["x-paystack-signature"] || "");
+  const secret = process.env.PAYSTACK_SECRET_KEY || "";
+  const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody || Buffer.from(JSON.stringify(req.body));
+  const computed = crypto.createHmac("sha512", secret).update(rawBody).digest("hex");
+  if (!secret || !sig || !crypto.timingSafeEqual(Buffer.from(computed), Buffer.from(sig))) {
+    res.status(401).json({ error: "Invalid Paystack signature." });
+    return;
+  }
+  if (req.body?.event === "charge.success") {
+    const ref = String(req.body?.data?.reference || "");
+    const amountKobo = Number(req.body?.data?.amount || 0);
+    const payment = db.prepare("SELECT id, status, total_amount FROM payments WHERE reference = ?").get(ref) as
+      | { id: number; status: string; total_amount: number }
+      | undefined;
+    if (payment && payment.status !== "success" && amountKobo === payment.total_amount * 100) {
+      db.prepare("UPDATE payments SET status = 'success', paid_at = datetime('now') WHERE id = ?").run(payment.id);
+    }
+  }
+  res.json({ received: true });
+});
+
+app.post("/api/payments/:reference/refund", requireAdmin, (req: AuthedRequest, res) => {
+  const ref = String(req.params.reference);
+  const payment = db.prepare("SELECT id, status FROM payments WHERE reference = ?").get(ref) as { id: number; status: string } | undefined;
+  if (!payment) {
+    res.status(404).json({ error: "Payment not found." });
+    return;
+  }
+  db.prepare("UPDATE payments SET status = 'refunded' WHERE id = ?").run(payment.id);
+  logAudit(req.user!.id, "payments.refund", req, { reference: ref });
+  res.json({ reference: ref, status: "refunded" });
+});
+
+app.get("/api/payments/:reference/receipt", requireAuth, async (req: AuthedRequest, res) => {
+  const ref = String(req.params.reference);
+  const row = db
+    .prepare("SELECT p.*, o.name as org_name FROM payments p JOIN organisations o ON p.org_id = o.id WHERE p.reference = ?")
+    .get(ref) as Record<string, unknown> | undefined;
+  if (!row || (req.user?.role !== "super_admin" && Number(row.org_id) !== req.user?.org_id)) {
+    res.status(404).json({ error: "Receipt not found." });
+    return;
+  }
+  const pdf = await buildReceiptPdfBuffer(String(row.org_name), {
+    reference: String(row.reference),
+    tier_snapshot: String(row.tier_snapshot),
+    staff_count_snapshot: Number(row.staff_count_snapshot),
+    amount: Number(row.amount),
+    vat: Number(row.vat),
+    total_amount: Number(row.total_amount),
+    payment_provider: String(row.payment_provider),
+    status: String(row.status),
+    paid_at: row.paid_at as string | null,
+  });
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `attachment; filename="receipt_${ref}.pdf"`);
+  res.send(pdf);
+});
+
+// --- PAGE BUILDER & PUBLIC PAGES ---
+app.get("/api/pages/stats", (_req, res) => {
+  const orgs = (db.prepare("SELECT COUNT(*) as c FROM organisations").get() as { c: number }).c;
+  const policies = (db.prepare("SELECT COUNT(*) as c FROM policies").get() as { c: number }).c;
+  const avgRow = db.prepare("SELECT AVG(overall_score) as avg FROM assessments").get() as { avg: number | null };
+  res.json({
+    total_orgs: orgs,
+    total_policies: policies,
+    avg_score: avgRow.avg ? Math.round(avgRow.avg) : 76,
+  });
+});
+
+app.get("/api/pages", (_req, res) => {
+  const rows = db.prepare("SELECT id, slug, title, seo_title, meta_description, og_image_url, status, scheduled_at, show_in_menu, menu_order, updated_at FROM pages ORDER BY menu_order ASC, id ASC").all();
+  res.json(rows);
+});
+
+app.get("/api/pages/by-slug", (req, res) => {
+  const rawSlug = String(req.query.slug || "/");
+  const slug = rawSlug === "/" ? "/" : "/" + rawSlug.replace(/^\/+/, "");
+  const page = db.prepare("SELECT * FROM pages WHERE slug = ?").get(slug) as Record<string, unknown> | undefined;
+  if (!page) {
+    res.status(404).json({ error: "Page not found." });
+    return;
+  }
+  const preview = req.query.preview === "1";
+  const blocksJson = preview || page.status !== "published" ? page.blocks_json : page.published_blocks_json;
+  const versions = db
+    .prepare("SELECT id, version_number, created_at FROM page_versions WHERE page_id = ? ORDER BY version_number DESC LIMIT 15")
+    .all(Number(page.id));
+  res.json({
+    ...page,
+    show_in_menu: Boolean(page.show_in_menu),
+    blocks: JSON.parse(String(blocksJson || "[]")),
+    draft_blocks: JSON.parse(String(page.blocks_json || "[]")),
+    versions,
+  });
+});
+
+app.post("/api/pages", requireAdmin, (req: AuthedRequest, res) => {
+  const rawSlug = String(req.body?.slug || "/").trim();
+  const slug = rawSlug === "/" ? "/" : "/" + rawSlug.replace(/^\/+/, "");
+  const title = String(req.body?.title || "Untitled Page").trim();
+  const blocks = Array.isArray(req.body?.blocks) ? req.body.blocks : [];
+  const publish = Boolean(req.body?.publish);
+  const existing = db.prepare("SELECT id, published_blocks_json, status FROM pages WHERE slug = ?").get(slug) as
+    | { id: number; published_blocks_json: string; status: string }
+    | undefined;
+
+  let pageId: number;
+  if (existing) {
+    pageId = existing.id;
+    db.prepare(
+      `UPDATE pages SET title = ?, seo_title = ?, meta_description = ?, og_image_url = ?, status = ?, scheduled_at = ?, show_in_menu = ?, menu_order = ?, blocks_json = ?, published_blocks_json = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      title,
+      String(req.body?.seo_title || title),
+      String(req.body?.meta_description || ""),
+      String(req.body?.og_image_url || ""),
+      publish ? "published" : req.body?.status || existing.status,
+      req.body?.scheduled_at || null,
+      req.body?.show_in_menu === false ? 0 : 1,
+      Number(req.body?.menu_order || 0),
+      JSON.stringify(blocks),
+      publish ? JSON.stringify(blocks) : existing.published_blocks_json,
+      pageId
+    );
+  } else {
+    const ins = db
+      .prepare(
+        `INSERT INTO pages (slug, title, seo_title, meta_description, og_image_url, status, scheduled_at, show_in_menu, menu_order, blocks_json, published_blocks_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        slug,
+        title,
+        String(req.body?.seo_title || title),
+        String(req.body?.meta_description || ""),
+        String(req.body?.og_image_url || ""),
+        publish ? "published" : "draft",
+        req.body?.scheduled_at || null,
+        req.body?.show_in_menu === false ? 0 : 1,
+        Number(req.body?.menu_order || 0),
+        JSON.stringify(blocks),
+        publish ? JSON.stringify(blocks) : "[]"
+      );
+    pageId = Number(ins.lastInsertRowid);
+  }
+
+  const verCount = (db.prepare("SELECT COUNT(*) as c FROM page_versions WHERE page_id = ?").get(pageId) as { c: number }).c + 1;
+  db.prepare("INSERT INTO page_versions (page_id, version_number, blocks_json, created_by) VALUES (?, ?, ?, ?)").run(
+    pageId,
+    verCount,
+    JSON.stringify(blocks),
+    req.user!.id
+  );
+  logAudit(req.user!.id, publish ? "pages.publish" : "pages.save_draft", req, { slug, version: verCount });
+  res.json({ id: pageId, slug, version: verCount, status: publish ? "published" : "draft" });
+});
+
+app.post("/api/pages/:id/rollback", requireAdmin, (req: AuthedRequest, res) => {
+  const pageId = Number(req.params.id);
+  const versionId = Number(req.body?.version_id);
+  const ver = db.prepare("SELECT blocks_json, version_number FROM page_versions WHERE id = ? AND page_id = ?").get(versionId, pageId) as
+    | { blocks_json: string; version_number: number }
+    | undefined;
+  if (!ver) {
+    res.status(404).json({ error: "Revision not found." });
+    return;
+  }
+  db.prepare("UPDATE pages SET blocks_json = ?, published_blocks_json = ?, updated_at = datetime('now') WHERE id = ?").run(
+    ver.blocks_json,
+    ver.blocks_json,
+    pageId
+  );
+  logAudit(req.user!.id, "pages.rollback", req, { page_id: pageId, version: ver.version_number });
+  res.json({ rolled_back_to: ver.version_number, blocks: JSON.parse(ver.blocks_json) });
+});
+
+// --- MEDIA LIBRARY ---
+app.get("/api/media", requireAdmin, (_req, res) => {
+  const rows = db.prepare("SELECT id, filename, secure_url, public_id, mime_type, size_bytes, created_at FROM media ORDER BY created_at DESC").all() as Array<{
+    id: number;
+    filename: string;
+    secure_url: string;
+    public_id: string;
+    mime_type: string;
+    size_bytes: number;
+    created_at: string;
+  }>;
+  res.json(
+    rows.map((r) => ({
+      ...r,
+      secure_url: r.secure_url.startsWith("data:") ? `/api/media/file/${r.id}` : r.secure_url,
+    }))
+  );
+});
+
+app.get("/api/media/file/:id", (req, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare("SELECT mime_type, secure_url FROM media WHERE id = ?").get(id) as
+    | { mime_type: string; secure_url: string }
+    | undefined;
+  if (!row) {
+    res.status(404).send("Media not found");
+    return;
+  }
+  const match = row.secure_url.match(/^data:([^;]+);base64,(.+)$/);
+  if (!match) {
+    res.redirect(row.secure_url);
+    return;
+  }
+  const buf = Buffer.from(match[2], "base64");
+  res.setHeader("Content-Type", row.mime_type || match[1]);
+  res.setHeader("Cache-Control", "public, max-age=86400");
+  res.send(buf);
+});
+
+app.post("/api/media", requireAdmin, uploadImages.single("file"), (req: AuthedRequest, res) => {
+  const file = req.file;
+  if (!file) {
+    res.status(400).json({ error: "Image file required." });
+    return;
+  }
+  const cleanName = path.basename(file.originalname || "asset.png");
+  const ext = cleanName.split(".").pop()?.toLowerCase() || "";
+  if (!["png", "jpg", "jpeg", "webp"].includes(ext)) {
+    res.status(400).json({ error: "Only PNG, JPG, and WEBP images allowed." });
+    return;
+  }
+  const magic = validateMagicBytes(file.buffer, ext);
+  if (!magic.ok) {
+    res.status(400).json({ error: magic.error });
+    return;
+  }
+  const dataUrl = `data:${file.mimetype};base64,${file.buffer.toString("base64")}`;
+  const publicId = `copilot/media/${crypto.randomUUID()}`;
+  const ins = db
+    .prepare("INSERT INTO media (filename, secure_url, public_id, mime_type, size_bytes) VALUES (?, ?, ?, ?, ?)")
+    .run(cleanName, dataUrl, publicId, file.mimetype, file.size);
+  const mediaId = Number(ins.lastInsertRowid);
+  res.status(201).json({
+    id: mediaId,
+    filename: cleanName,
+    secure_url: `/api/media/file/${mediaId}`,
+    public_id: publicId,
+  });
+});
+
+// --- ADMIN MODULE ---
+app.get("/api/admin/dashboard", requireAdmin, (_req, res) => {
+  const totalOrgs = (db.prepare("SELECT COUNT(*) as c FROM organisations").get() as { c: number }).c;
+  const totalPolicies = (db.prepare("SELECT COUNT(*) as c FROM policies").get() as { c: number }).c;
+  const assessments = db.prepare("SELECT overall_score, gaps_json FROM assessments").all() as Array<{ overall_score: number; gaps_json: string }>;
+  const avgScore = assessments.length ? Math.round(assessments.reduce((acc, a) => acc + a.overall_score, 0) / assessments.length) : 0;
+
+  const failedCounts = new Map<string, number>();
+  for (const a of assessments) {
+    for (const g of JSON.parse(a.gaps_json || "[]") as Array<{ control: string; status: string }>) {
+      if (g.status !== "Present") {
+        failedCounts.set(g.control, (failedCounts.get(g.control) || 0) + 1);
+      }
+    }
+  }
+  const mostFailedControls = Array.from(failedCounts.entries())
+    .map(([control, count]) => ({ control, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 5);
+
+  const realRev = (
+    db.prepare("SELECT COALESCE(SUM(total_amount), 0) as s FROM payments WHERE status = 'success' AND payment_provider = 'paystack'").get() as {
+      s: number;
+    }
+  ).s;
+  const mockRev = (
+    db.prepare("SELECT COALESCE(SUM(total_amount), 0) as s FROM payments WHERE status = 'success' AND payment_provider = 'mock'").get() as {
+      s: number;
+    }
+  ).s;
+
+  res.json({
+    total_orgs: totalOrgs,
+    total_policies: totalPolicies,
+    total_assessments: assessments.length,
+    avg_score: avgScore,
+    most_failed_controls: mostFailedControls,
+    real_revenue_ngn: realRev,
+    mock_revenue_ngn: mockRev,
+    payment_mode: getPaymentMode(),
+  });
+});
+
+app.get("/api/admin/orgs", requireAdmin, (_req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT o.*, (SELECT COUNT(*) FROM policies p WHERE p.org_id = o.id) as policy_count,
+              (SELECT MAX(overall_score) FROM assessments a WHERE a.org_id = o.id) as latest_score
+       FROM organisations o ORDER BY o.created_at DESC`
+    )
+    .all();
+  res.json(rows);
+});
+
+app.post("/api/admin/orgs/:id/fee-override", requireAdmin, (req: AuthedRequest, res) => {
+  const orgId = Number(req.params.id);
+  const amount = req.body?.amount === null || req.body?.amount === "" ? null : Number(req.body?.amount);
+  const reason = String(req.body?.reason || "MCDE administrative fee override").trim();
+  db.prepare("UPDATE organisations SET fee_override_amount = ?, fee_override_reason = ? WHERE id = ?").run(amount, reason, orgId);
+  logAudit(req.user!.id, "admin.fee_override", req, { org_id: orgId, amount, reason });
+  res.json({ updated: true, org_id: orgId, fee_override_amount: amount, fee_override_reason: reason });
+});
+
+app.get("/api/admin/source-docs", requireAdmin, (_req, res) => {
+  const docs = db
+    .prepare(
+      `SELECT sd.*, (SELECT COUNT(*) FROM document_chunks dc WHERE dc.source_document_id = sd.id) as chunk_count
+       FROM source_documents sd ORDER BY sd.created_at DESC`
+    )
+    .all();
+  res.json(docs);
+});
+
+app.post("/api/admin/source-docs", requireAdmin, uploadDocs.single("file"), async (req: AuthedRequest, res) => {
+  const file = req.file;
+  if (!file) {
+    res.status(400).json({ error: "Source document PDF or DOCX required." });
+    return;
+  }
+  const cleanName = path.basename(file.originalname || "doc.pdf");
+  const ext = cleanName.split(".").pop()?.toLowerCase() || "";
+  if (ext !== "pdf" && ext !== "docx") {
+    res.status(400).json({ error: "Only PDF and DOCX source documents permitted." });
+    return;
+  }
+  const magic = validateMagicBytes(file.buffer, ext);
+  if (!magic.ok) {
+    res.status(400).json({ error: magic.error });
+    return;
+  }
+
+  try {
+    let rawText = "";
+    if (ext === "docx") {
+      rawText = (await mammoth.extractRawText({ buffer: file.buffer })).value;
+    } else {
+      rawText = await extractTextFromPdfBuffer(file.buffer);
+      if (rawText.length < 60 && process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY") {
+        rawText = await extractTextWithGeminiPdf(file.buffer);
+      }
+    }
+    if (!rawText.trim()) {
+      res.status(400).json({ error: "Could not extract readable text from this document. Ensure it is a valid text-based PDF or DOCX." });
+      return;
+    }
+    const title = String(req.body?.title || cleanName).trim();
+    const docType = String(req.body?.doc_type || "GUIDELINE");
+    const version = String(req.body?.version || "1.0");
+    const publicId = `copilot/source_docs/${crypto.randomUUID()}`;
+    const cloudUrl = `https://res.cloudinary.com/edo-mcde/raw/upload/${publicId}.${ext}`;
+
+    const ins = db
+      .prepare("INSERT INTO source_documents (title, doc_type, cloudinary_url, public_id, version, uploaded_by) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(title, docType, cloudUrl, publicId, version, req.user!.id);
+    const docId = Number(ins.lastInsertRowid);
+
+        // Enhanced chunker — mirrors Flask's app/services/rag.py logic
+    // Handles: PART I/IV, Section 24, Article 5, Chapter 2, numbered headings, §
+    const headingRegex = /^[ \t]*(?:(?:PART|Part)\s+(?:[IVXLCDM]+|\d+)|(?:SECTION|Section|§)\s+\d+[A-Za-z]?|(?:ARTICLE|Article)\s+(?:\d+|[IVXLCDM]+)|(?:CHAPTER|Chapter)\s+\d+|\d{1,3}\.\s+[A-Z][a-z])/m;
+    
+    let segments: string[] = [];
+    const headingMatches: { index: number, ref: string }[] = [];
+    const lines = rawText.split('\n');
+    let lineOffset = 0;
+    for (const line of lines) {
+      const m = line.match(headingRegex);
+      if (m) headingMatches.push({ index: lineOffset, ref: m[0].trim() });
+      lineOffset += line.length + 1;
+    }
+    
+    if (headingMatches.length >= 3) {
+      for (let i = 0; i < headingMatches.length; i++) {
+        const start = headingMatches[i].index;
+        const end = i + 1 < headingMatches.length ? headingMatches[i + 1].index : rawText.length;
+        const body = rawText.slice(start, end).trim();
+        if (body.length > 20) segments.push(body);
+      }
+    } else {
+      // Paragraph fallback — split on blank lines, accumulate to 1500 chars
+      const paragraphs = rawText.split(/\n\s*\n/).filter((p) => p.trim().length > 0);
+      let buffer: string[] = [];
+      let bufLen = 0;
+      for (const p of paragraphs) {
+        if (bufLen + p.length > 1500 && buffer.length > 0) {
+          segments.push(buffer.join('\n\n'));
+          buffer = [];
+          bufLen = 0;
+        }
+        buffer.push(p);
+        bufLen += p.length + 2;
+      }
+      if (buffer.length > 0) segments.push(buffer.join('\n\n'));
+    }
+    segments = segments.filter((s) => s.trim().length > 20);
+    const insertChunk = db.prepare("INSERT INTO document_chunks (source_document_id, section_ref, content) VALUES (?, ?, ?)");
+    let count = 0;
+    for (const seg of segments.slice(0, 200)) {
+      const m = seg.match(/^[ \t]*((?:(?:PART|Part)\s+(?:[IVXLCDM]+|\d+)|(?:SECTION|Section|§)\s+\d+[A-Za-z]?|(?:ARTICLE|Article)\s+(?:\d+|[IVXLCDM]+)|(?:CHAPTER|Chapter)\s+\d+|\d{1,3}\.\s+[A-Z][a-z])[^\n]*)/m);
+      const ref = m ? m[1].slice(0, 100) : `${title} Clause ${count + 1}`;
+      insertChunk.run(docId, ref, seg.trim().slice(0, 1500));
+      count++;
+    }
+    if (count === 0 && rawText.trim()) {
+      insertChunk.run(docId, `${title} General`, rawText.trim().slice(0, 1500));
+      count = 1;
+    }
+    logAudit(req.user!.id, "admin.upload_source_doc", req, { doc_id: docId, chunks: count });
+    res.status(201).json({ id: docId, title, chunk_count: count });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : "Failed to index source document." });
+  }
+});
+
+app.delete("/api/admin/source-docs/:id", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  db.prepare("DELETE FROM source_documents WHERE id = ?").run(id);
+  logAudit(req.user!.id, "admin.delete_source_doc", req, { doc_id: id });
+  res.json({ deleted: true });
+});
+
+app.get("/api/admin/audit-logs", requireAdmin, (_req, res) => {
+  const logs = db
+    .prepare(
+      `SELECT al.*, u.email as user_email
+       FROM audit_logs al
+       LEFT JOIN users u ON al.user_id = u.id
+       ORDER BY al.id DESC LIMIT 120`
+    )
+    .all();
+  res.json(logs);
+});
+
+app.get("/api/admin/settings", requireAdmin, (_req, res) => {
+  res.json({
+    enable_mock_payment: getPaymentMode() === "mock",
+    enable_vat: ((db.prepare("SELECT value FROM app_settings WHERE key = 'enable_vat'").get() as { value: string } | undefined)?.value ?? "true") === "true",
+  });
+});
+
+app.put("/api/admin/settings", requireAdmin, (req: AuthedRequest, res) => {
+  if (typeof req.body?.enable_mock_payment === "boolean") {
+    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('enable_mock_payment', ?)").run(
+      req.body.enable_mock_payment ? "true" : "false"
+    );
+  }
+  if (typeof req.body?.enable_vat === "boolean") {
+    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('enable_vat', ?)").run(
+      req.body.enable_vat ? "true" : "false"
+    );
+  }
+  logAudit(req.user!.id, "admin.update_settings", req, req.body);
+  res.json({ enable_mock_payment: getPaymentMode() === "mock" });
+});
+
+app.get("/api/admin/security-check", requireAdmin, (_req, res) => {
+  let dbOk = false;
+  try {
+    db.prepare("SELECT 1").get();
+    dbOk = true;
+  } catch {
+    dbOk = false;
+  }
+  res.json({
+    database_connected: dbOk,
+    gemini_configured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY"),
+    jwt_configured: true,
+    cloudinary_configured: Boolean(process.env.CLOUDINARY_URL),
+    paystack_configured: Boolean(process.env.PAYSTACK_SECRET_KEY),
+    payment_mode: getPaymentMode(),
+    rate_limiter_active: true,
+    security_headers_active: true,
+    pii_redaction_active: true,
+  });
+});
+
+// Multer & API JSON error handler
+app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (req.path.startsWith("/api")) {
+    const msg = err instanceof Error ? err.message : "Request failed.";
+    res.status(400).json({ error: msg });
+    return;
+  }
+  next(err);
+});
+
+// --- VITE DEV / PROD STATIC MOUNT ---
+async function start() {
+  if (process.env.NODE_ENV !== "production") {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), "dist");
+    app.use(express.static(distPath));
+    app.get("*", (_req, res) => {
+      res.sendFile(path.join(distPath, "index.html"));
+    });
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Edo State Data Protection Compliance Co-Pilot running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+start();

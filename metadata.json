@@ -1,0 +1,8 @@
+{
+  "name": "Edo State Data Protection Compliance Co-Pilot",
+  "description": "NDPA 2023 and NDPC GAID compliance platform by Edo State Ministry of Communication and Digital Economy (MCDE / EDODiDA).",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

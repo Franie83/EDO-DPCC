@@ -1,0 +1,52 @@
+﻿# Node
+node_modules/
+build/
+dist/
+coverage/
+*.log
+.DS_Store
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+
+# Python venv
+backend/venv/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Databases & runtime data
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/*.db.bak*
+backend/instance/
+backend/*.db
+instance/
+
+# Uploads & temp
+uploads/
+tmp/
+temp/
+
+# Backups we created during enhancement
+*.bak
+*.bak-*
+*.bak2-*
+*.backup-*
+
+# Large source PDFs (keep regulation PDFs out of repo — they're regenerable)
+*.pdf
+!regulations-clean/*.pdf
+
+# OS & editor
+.vscode/
+.idea/
+*.swp
