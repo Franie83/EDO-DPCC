@@ -2,6 +2,145 @@
 import { db } from "./db.ts";
 import { sanitizeHtml, stripPii } from "./security.ts";
 
+interface ChecklistItem {
+  domain: string;
+  ndpa_section: string;
+  keywords: string[];
+  weight: number;
+}
+
+const NDPA_COMPLIANCE_CHECKLIST: ChecklistItem[] = [
+  { domain: "Lawful Basis", ndpa_section: "24(1), 25(1)", keywords: ["lawful basis", "consent", "contractual obligation", "legal obligation", "legitimate interest", "vital interest"], weight: 2 },
+  { domain: "Transparency", ndpa_section: "24(1)(a), 25", keywords: ["we will inform", "privacy notice", "purpose", "what we collect", "how we use"], weight: 2 },
+  { domain: "Data Minimisation", ndpa_section: "24(1)(c)", keywords: ["minimisation", "adequate, relevant", "limited to what is necessary", "only collect"], weight: 1 },
+  { domain: "Accuracy", ndpa_section: "24(1)(e)", keywords: ["accurate", "updated", "correct"], weight: 1 },
+  { domain: "Retention", ndpa_section: "24(1)(d)", keywords: ["retention", "how long", "retain for", "retention period"], weight: 2 },
+  { domain: "Security", ndpa_section: "24(1)(f), 24(2)", keywords: ["security", "encryption", "access control", "technical and organisational", "firewall"], weight: 2 },
+  { domain: "DPO & Governance", ndpa_section: "32", keywords: ["data protection officer", "dpo", "dpo contact"], weight: 2 },
+  { domain: "Rights", ndpa_section: "34-38", keywords: ["right of access", "rectification", "erasure", "portability", "right to object", "withdraw consent"], weight: 2 },
+  { domain: "Breach", ndpa_section: "40", keywords: ["breach", "72 hour", "72-hour", "notify the commission", "notification"], weight: 2 },
+  { domain: "Third-Party", ndpa_section: "29", keywords: ["third party", "third-party", "processor", "data processing agreement", "dpa", "vendor"], weight: 2 },
+  { domain: "Cross-Border", ndpa_section: "41-43", keywords: ["cross-border", "transfer", "adequacy", "standard contractual", "scc", "eu cloud"], weight: 2 },
+  { domain: "Children", ndpa_section: "31", keywords: ["child", "children", "parental", "guardian", "under 18", "minor"], weight: 2 },
+  { domain: "DPIA", ndpa_section: "GAID 12-15, 28", keywords: ["dpia", "data protection impact assessment", "high risk processing"], weight: 1 },
+  { domain: "Accountability", ndpa_section: "24(3), 44", keywords: ["accountability", "audit", "record keeping", "compliance officer"], weight: 1 },
+  { domain: "Cookies", ndpa_section: "GAID 19", keywords: ["cookies", "tracking", "analytics"], weight: 1 },
+  { domain: "Consent Withdrawal", ndpa_section: "25, GAID 17", keywords: ["withdraw consent", "withdraw your consent"], weight: 1 },
+  { domain: "Complaint to NDPC", ndpa_section: "34(1)(a)(vi), GAID 39", keywords: ["ndpc", "nigeria data protection commission", "complaint", "lodge a complaint"], weight: 1 },
+  { domain: "Automated Decisions", ndpa_section: "37", keywords: ["automated decision", "profiling", "automated processing"], weight: 1 },
+  { domain: "Processor Obligations", ndpa_section: "29", keywords: ["processor", "act on instructions", "documented instructions"], weight: 1 },
+  { domain: "Data Transfer Risks", ndpa_section: "43", keywords: ["transfer risk", "risk of transfer", "informed of transfer"], weight: 1 },
+];
+
+function validateScoreAgainstChecklist(
+  aiScore: number,
+  policyText: string,
+  aiDomains: Record<string, number>
+): {
+  correctedScore: number;
+  correctedDomains: Record<string, number>;
+  gaps: Array<{ control: string; policy_says: string; status: "Missing" | "Partial" | "Present" | "Wrong"; risk: "Critical" | "High" | "Low" | "Medium"; ndpa_ref: string; recommended_fix: string }>;
+  checklistPresent: number;
+  checklistTotal: number;
+} {
+  const policyLower = (policyText || "").toLowerCase();
+  const gaps: Array<{ control: string; policy_says: string; status: "Missing" | "Partial" | "Present" | "Wrong"; risk: "Critical" | "High" | "Low" | "Medium"; ndpa_ref: string; recommended_fix: string }> = [];
+
+  // Aggregate scores per domain (some domains have multiple checklist items)
+  const domainAggregate: Record<string, { total: number; matched: number; weight: number }> = {};
+
+  for (const item of NDPA_COMPLIANCE_CHECKLIST) {
+    if (!domainAggregate[item.domain]) {
+      domainAggregate[item.domain] = { total: 0, matched: 0, weight: 0 };
+    }
+    domainAggregate[item.domain].total += 1;
+    domainAggregate[item.domain].weight += item.weight;
+
+    const matched = item.keywords.some(kw => policyLower.includes(kw.toLowerCase()));
+    if (matched) {
+      domainAggregate[item.domain].matched += 1;
+    } else {
+      gaps.push({
+        control: `${item.domain} Coverage`,
+        policy_says: "Not explicitly addressed in uploaded policy",
+        status: "Missing",
+        risk: item.weight >= 2 ? "High" : "Medium",
+        ndpa_ref: `NDPA Sec ${item.ndpa_section}`,
+        recommended_fix: `Add explicit ${item.domain.toLowerCase()} provisions per NDPA Sec ${item.ndpa_section}. Keywords to cover: ${item.keywords.slice(0, 3).join(", ")}.`,
+      });
+    }
+  }
+
+  // Compute per-domain checklist score (0-100)
+  const correctedDomains: Record<string, number> = {};
+  let totalWeight = 0;
+  let weightedScore = 0;
+
+  for (const [domain, agg] of Object.entries(domainAggregate)) {
+    const ratio = agg.matched / Math.max(1, agg.total);
+    const checklistScore = Math.round(ratio * 100);
+    // Blend with AI domain if AI provided one, else use checklist
+    const aiDomain = aiDomains[domain];
+    let blended: number;
+    if (typeof aiDomain === "number" && aiDomain > 0) {
+      // 60% checklist + 40% AI (checklist is objective)
+      blended = Math.round(0.6 * checklistScore + 0.4 * aiDomain);
+    } else {
+      blended = checklistScore;
+    }
+    // Penalize if checklist found 0 matches
+    if (agg.matched === 0) blended = Math.min(blended, 25);
+    correctedDomains[domain] = Math.max(0, Math.min(100, blended));
+    weightedScore += blended * agg.weight;
+    totalWeight += agg.weight;
+  }
+
+  // Fill missing domains with default
+  const allDomains = ["Lawful Basis","Rights","Retention","Security","Breach","Third-Party","Cross-Border","DPO & Governance","DPIA","Children","Transparency","Accountability"];
+  for (const d of allDomains) {
+    if (typeof correctedDomains[d] !== "number") correctedDomains[d] = 30;
+  }
+
+  const checklistScore = totalWeight > 0 ? Math.round(weightedScore / totalWeight) : 0;
+  // Overall: 60% checklist + 40% AI
+  const correctedScore = Math.round(0.6 * checklistScore + 0.4 * Math.max(0, Math.min(100, aiScore)));
+  const totalMatched = Object.values(domainAggregate).reduce((s, a) => s + a.matched, 0);
+  const totalItems = Object.values(domainAggregate).reduce((s, a) => s + a.total, 0);
+
+  return { correctedScore, correctedDomains, gaps, checklistPresent: totalMatched, checklistTotal: totalItems };
+}
+
+function computeDomainScoresFromGaps(gaps: any[]): Record<string, number> {
+  const domains = ["Lawful Basis","Rights","Retention","Security","Breach","Third-Party","Cross-Border","DPO & Governance","DPIA","Children","Transparency","Accountability"];
+  const base: Record<string, number> = {};
+  domains.forEach(d => (base[d] = 72));
+  const map: Record<string, string[]> = {
+    "Lawful Basis": ["lawful","consent","legal basis"],
+    "Rights": ["right","access","rectification","erasure","portability"],
+    "Retention": ["retention","retain","storage"],
+    "Security": ["security","encryption","access control"],
+    "Breach": ["breach","incident","notification"],
+    "Third-Party": ["third party","processor","vendor","paystack","nibss"],
+    "Cross-Border": ["cross-border","transfer","aws","ireland","eu cloud"],
+    "DPO & Governance": ["dpo","governance","data protection officer"],
+    "DPIA": ["dpia","impact assessment"],
+    "Children": ["child","children","parental","guardian"],
+    "Transparency": ["transparency","notice","inform"],
+    "Accountability": ["accountability","audit","compliance"],
+  };
+  for (const g of gaps || []) {
+    const control = String(g?.control || "").toLowerCase();
+    const status = String(g?.status || "").toLowerCase();
+    for (const [domain, kws] of Object.entries(map)) {
+      if (kws.some(k => control.includes(k))) {
+        const delta = status === "missing" ? -22 : status === "partial" ? -10 : status === "wrong" ? -18 : 0;
+        base[domain] = Math.max(10, Math.min(100, (base[domain] || 72) + delta));
+      }
+    }
+  }
+  return base;
+}
+
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
@@ -308,11 +447,34 @@ UPLOADED POLICY TEXT: ${safeText}`,
   });
 
   const parsed = JSON.parse(response.text || "{}") as AssessmentOutput;
-  const overall_score = Math.max(0, Math.min(100, Number(parsed.overall_score || 0)));
+  const rawAiScore = Math.max(0, Math.min(100, Number(parsed.overall_score || 0)));
+
+  // Run deterministic checklist to validate AI score
+  const checklist = validateScoreAgainstChecklist(
+    rawAiScore,
+    extractedText,
+    parsed.domain_scores || {}
+  );
+
+  // Merge gaps: AI-detected + checklist-detected (dedupe by control name)
+  const aiGaps = Array.isArray(parsed.gaps) ? parsed.gaps : [];
+  const checklistGaps = checklist.gaps || [];
+  const seenControls = new Set(aiGaps.map((g: any) => String(g?.control || "").toLowerCase()));
+  const mergedGaps = [
+    ...aiGaps,
+    ...checklistGaps.filter((g: any) => !seenControls.has(String(g?.control || "").toLowerCase())),
+  ];
+
+  // Use corrected score (blended checklist + AI)
+  const finalScore = checklist.correctedScore;
+
   return {
-    ...parsed,
-    overall_score,
-    grade: computeGrade(overall_score),
+    overall_score: finalScore,
+    grade: computeGrade(finalScore),
+    domain_scores: checklist.correctedDomains,
+    gaps: mergedGaps,
+    clause_comparisons: Array.isArray(parsed.clause_comparisons) ? parsed.clause_comparisons : [],
+    remediation: parsed.remediation || { fix_now_0_7_days: [], fix_soon_7_30_days: [], improve_30_90_days: [] },
   };
 }
 

@@ -555,6 +555,16 @@ app.post("/api/assessments/upload", requireAuth, uploadDocs.single("file"), asyn
     };
     const assessment = await assessPolicyWithRag(orgProfile, extractedText, policyType);
 
+    // Defensive: ensure all required fields exist (AI sometimes returns partial data)
+    const safeAssessment = {
+      overall_score: Math.max(0, Math.min(100, Number(assessment?.overall_score ?? 0))),
+      grade: assessment?.grade ?? "Critically Non-Compliant",
+      domain_scores: assessment?.domain_scores ?? {},
+      gaps: Array.isArray(assessment?.gaps) ? assessment.gaps : [],
+      clause_comparisons: Array.isArray(assessment?.clause_comparisons) ? assessment.clause_comparisons : [],
+      remediation: assessment?.remediation ?? { fix_now_0_7_days: [], fix_soon_7_30_days: [], improve_30_90_days: [] },
+    };
+
     const cloudUrl = `https://res.cloudinary.com/edo-mcde/raw/authenticated/copilot/assessments/${orgId}/${crypto.randomUUID()}.${ext}`;
     const ins = db
       .prepare(
@@ -565,14 +575,14 @@ app.post("/api/assessments/upload", requireAuth, uploadDocs.single("file"), asyn
         orgId,
         cleanName,
         policyType,
-        cloudUrl,
-        extractedText,
-        assessment.overall_score,
-        assessment.grade,
-        JSON.stringify(assessment.domain_scores),
-        JSON.stringify(assessment.gaps),
-        JSON.stringify(assessment.clause_comparisons),
-        JSON.stringify(assessment.remediation)
+        cloudUrl || null,
+        extractedText || "",
+        safeAssessment.overall_score,
+        safeAssessment.grade,
+        JSON.stringify(safeAssessment.domain_scores),
+        JSON.stringify(safeAssessment.gaps),
+        JSON.stringify(safeAssessment.clause_comparisons),
+        JSON.stringify(safeAssessment.remediation)
       );
 
     const assessmentId = Number(ins.lastInsertRowid);
