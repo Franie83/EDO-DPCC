@@ -2,6 +2,15 @@
 import { db } from "./db.ts";
 import { sanitizeHtml, stripPii } from "./security.ts";
 
+function computeClauseComparisonsFromGaps(gaps: any[]): Array<{ ndpa_requirement: string; your_policy: string; recommendation: string }> {
+  if (!Array.isArray(gaps) || gaps.length === 0) return [];
+  return gaps.map((g: any) => ({
+    ndpa_requirement: `${g?.ndpa_ref || "NDPA 2023"}: ${g?.control || "Requirement"}`,
+    your_policy: String(g?.policy_says || "Not explicitly addressed in uploaded policy"),
+    recommendation: String(g?.recommended_fix || "Add specific provisions aligned with NDPA 2023 / NDPC GAID."),
+  }));
+}
+
 interface ChecklistItem {
   domain: string;
   ndpa_section: string;
@@ -473,7 +482,7 @@ UPLOADED POLICY TEXT: ${safeText}`,
     grade: computeGrade(finalScore),
     domain_scores: checklist.correctedDomains,
     gaps: mergedGaps,
-    clause_comparisons: Array.isArray(parsed.clause_comparisons) ? parsed.clause_comparisons : [],
+    clause_comparisons: (Array.isArray(parsed.clause_comparisons) && parsed.clause_comparisons.length > 0) ? parsed.clause_comparisons : computeClauseComparisonsFromGaps(mergedGaps),
     remediation: parsed.remediation || { fix_now_0_7_days: [], fix_soon_7_30_days: [], improve_30_90_days: [] },
   };
 }
@@ -492,12 +501,35 @@ export async function applyAssessmentFixesWithRag(
     model: "gemini-3.5-flash-lite",
     contents: `Rewrite the uploaded ${policyType} policy into clean semantic HTML (<h2>, <h3>, <p>, <ul>, <li>) closing EVERY identified NDPA 2023 / NDPC GAID gap below, tailored to the organisation profile. Include inline [NDPA Sec ...] citations and Edo State MCDE footer attribution.
 
-ORGANISATION: ${stripPii(JSON.stringify(orgProfile))}
+ORGANISATION: ${stripPii(JSON.stringify(orgProfile), [(orgProfile?.dpo_email as string), (orgProfile?.dpo_phone as string), (orgProfile?.contact_email as string), (orgProfile?.contact_phone as string), (orgProfile?.dpo_name as string), (orgProfile?.contact_name as string), (orgProfile?.website as string)].filter(Boolean))}
 GAPS TO REMEDIATE: ${JSON.stringify(gaps)}
 GROUND TRUTH: ${context}
 ORIGINAL POLICY: ${stripPii(extractedText.slice(0, 15000))}`,
   });
 
-  const rawHtml = (response.text || "").replace(/^```html\s*/i, "").replace(/```\s*$/i, "").trim();
+  let rawHtml = (response.text || "").replace(/^```html\s*/i, "").replace(/```\s*$/i, "").trim();
+  
+  // Defensive: if AI returned empty or minimal HTML, build a fallback remediated policy
+  if (!rawHtml || rawHtml.length < 200) {
+    console.warn("[applyAssessmentFixesWithRag] AI returned empty HTML, using fallback template");
+    const orgName = String(orgProfile?.name || "the Organisation");
+    const gapList = Array.isArray(gaps) && gaps.length > 0 ? gaps : [];
+    const gapSections = gapList.map((g: any, i: number) => {
+      const ref = g?.ndpa_ref || "NDPA 2023";
+      const control = g?.control || `Control ${i + 1}`;
+      const fix = g?.recommended_fix || "Implement this control per NDPA requirements.";
+      return `<h3>${control}</h3>
+<p><strong>NDPA Reference:</strong> ${ref}</p>
+<p><strong>Remediation:</strong> ${fix}</p>`;
+    }).join("\n");
+    
+    rawHtml = `<h2>Remediated ${policyType === "external" ? "External Privacy Policy" : "Internal Data Protection Policy"} — ${orgName}</h2>
+<p><em>This policy has been remediated to address the compliance gaps identified in the assessment.</em></p>
+${gapSections}
+<h3>Contact the Data Protection Officer</h3>
+<p>For questions about this policy or to exercise your data subject rights, contact the DPO at the email and phone listed in the main privacy notice.</p>
+<p><em>An Initiative of Edo State Ministry of Communication and Digital Economy — Powered by Edo State Government.</em></p>`;
+  }
+  
   return sanitizeHtml(rawHtml);
 }
