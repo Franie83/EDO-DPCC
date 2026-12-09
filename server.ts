@@ -381,7 +381,7 @@ app.get("/api/policies", requireAuth, (req: AuthedRequest, res) => {
 async function handlePolicyGeneration(req: AuthedRequest, res: express.Response, policyType: "external" | "internal") {
   const orgId = req.user?.org_id || Number(req.body?.org_id || 0);
   if (!orgId) {
-    res.status(400).json({ error: "Complete organisation profile before generating policies." });
+    res.status(400).json({ error: "Your account is not associated with an organisation. Please sign out and sign in again, or contact MCDE admin." });
     return;
   }
   if (req.user?.role !== "super_admin" && !orgHasPaidAccess(orgId)) {

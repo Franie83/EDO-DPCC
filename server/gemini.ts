@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from "@google/genai";
+﻿import { GoogleGenAI, Type } from "@google/genai";
 import { db } from "./db.ts";
 import { sanitizeHtml, stripPii } from "./security.ts";
 
@@ -54,7 +54,7 @@ export function retrieveGroundTruth(query: string, topK = 10): GroundTruthChunk[
 export async function extractTextWithGeminiPdf(pdfBuffer: Buffer): Promise<string> {
   const ai = getGeminiClient();
   const response = await ai.models.generateContent({
-    model: "gemini-4-hydrogen",
+    model: "gemini-3.5-flash-lite",
     contents: {
       parts: [
         {
@@ -84,7 +84,18 @@ export async function generatePolicyWithRag(
 
   const chunks = retrieveGroundTruth(query, 12);
   const context = chunks.map((c) => `[${c.source} | ${c.section_ref}]\n${c.content}`).join("\n\n");
-  const safeProfile = stripPii(JSON.stringify(orgProfile, null, 2));
+  const safeProfile = stripPii(
+    JSON.stringify(orgProfile, null, 2),
+    [
+      orgProfile?.dpo_email,
+      orgProfile?.dpo_phone,
+      orgProfile?.contact_email,
+      orgProfile?.contact_phone,
+      orgProfile?.dpo_name,
+      orgProfile?.contact_name,
+      orgProfile?.website,
+    ].filter(Boolean) as string[]
+  );
 
   const requiredSections =
     policyType === "external"
@@ -125,7 +136,7 @@ Requirements:
 - Output clean semantic HTML using ONLY <h2>, <h3>, <p>, <ul>, <li>, <strong>, <table>, <thead>, <tbody>, <tr>, <th>, <td>. Do NOT wrap in markdown code fences.
 - Personalise every section to the Organisation Profile (no generic placeholders like [Company Name]).
 - Cite exact NDPA/GAID sections inline in brackets, e.g., [NDPA Sec 25(1)], [NDPA Sec 40], [NDPA Sec 43].
-- Include a closing governance notice: "An Initiative of Edo State Ministry of Communication and Digital Economy — Powered by Edo State Government."
+- Include a closing governance notice: "An Initiative of Edo State Ministry of Communication and Digital Economy â€” Powered by Edo State Government."
 
 ${requiredSections}
 
@@ -136,7 +147,7 @@ GROUND TRUTH KNOWLEDGE BASE:
 ${context}`;
 
   const response = await ai.models.generateContent({
-    model: "gemini-4-hydrogen",
+    model: "gemini-3.5-flash-lite",
     contents: prompt,
   });
 
@@ -187,10 +198,18 @@ export async function assessPolicyWithRag(
   const chunks = retrieveGroundTruth(`NDPA 2023 GAID controls ${policyType} assessment`, 12);
   const context = chunks.map((c) => `[${c.source} | ${c.section_ref}]\n${c.content}`).join("\n\n");
   const safeText = stripPii(extractedText.slice(0, 20000));
-  const safeProfile = stripPii(JSON.stringify(orgProfile));
+  const safeProfile = stripPii(
+    JSON.stringify(orgProfile),
+    [
+      orgProfile?.dpo_email,
+      orgProfile?.dpo_phone,
+      orgProfile?.contact_email,
+      orgProfile?.contact_phone,
+    ].filter(Boolean) as string[]
+  );
 
   const response = await ai.models.generateContent({
-    model: "gemini-4-hydrogen",
+    model: "gemini-3.5-flash-lite",
     contents: `Assess the uploaded ${policyType} policy clause-by-clause strictly against the NDPA 2023 & NDPC GAID Ground Truth context below.
 Return realistic, rigorous domain scores (0-100) for all 12 NDPA domains, specific gap findings quoting the uploaded policy text, clause comparisons, and a 3-horizon remediation roadmap.
 
@@ -308,7 +327,7 @@ export async function applyAssessmentFixesWithRag(
   const context = chunks.map((c) => `[${c.section_ref}] ${c.content}`).join("\n\n");
 
   const response = await ai.models.generateContent({
-    model: "gemini-4-hydrogen",
+    model: "gemini-3.5-flash-lite",
     contents: `Rewrite the uploaded ${policyType} policy into clean semantic HTML (<h2>, <h3>, <p>, <ul>, <li>) closing EVERY identified NDPA 2023 / NDPC GAID gap below, tailored to the organisation profile. Include inline [NDPA Sec ...] citations and Edo State MCDE footer attribution.
 
 ORGANISATION: ${stripPii(JSON.stringify(orgProfile))}

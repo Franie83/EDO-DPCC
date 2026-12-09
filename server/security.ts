@@ -1,4 +1,4 @@
-import crypto from "node:crypto";
+﻿import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import type { Request, Response, NextFunction } from "express";
@@ -66,11 +66,27 @@ export function encryptSensitive(plainText: string): string {
   return `${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
 }
 
-export function stripPii(text: string): string {
-  return text
+export function stripPii(text: string, preserve: string[] = []): string {
+  if (!text) return text;
+  // Temporarily protect preserved values with placeholders
+  const placeholders: Array<[string, string]> = [];
+  preserve.forEach((val, i) => {
+    if (val && String(val).length > 3) {
+      const placeholder = `__PRESERVE_${i}_${Date.now()}__`;
+      placeholders.push([placeholder, String(val)]);
+      text = text.split(String(val)).join(placeholder);
+    }
+  });
+  // Apply PII redaction
+  text = text
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[EMAIL_REDACTED]")
     .replace(/\b(\+?234|0)[789][01]\d{8}\b/g, "[PHONE_REDACTED]")
     .replace(/\b\d{11}\b/g, "[ID_NUMBER_REDACTED]");
+  // Restore preserved values
+  placeholders.forEach(([placeholder, val]) => {
+    text = text.split(placeholder).join(val);
+  });
+  return text;
 }
 
 export function sanitizeHtml(html: string): string {
