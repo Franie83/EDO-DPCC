@@ -1,10 +1,37 @@
-import { useEffect, useRef, useState } from "react";
+﻿import { useEffect, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import { Download, Lock, Save, FilePlus2 } from "lucide-react";
 import { WorkspaceLayout } from "../components/Layout";
 import { CheckoutModal } from "../components/CheckoutModal";
 import { useAuthStore } from "../store/authStore";
 import { api } from "../lib/api";
+
+interface ReassessmentGap {
+  control: string;
+  status: string;
+  risk: string;
+  ndpa_ref: string;
+  policy_says?: string;
+  recommended_fix?: string;
+}
+
+interface MissingOrgInfo {
+  type: string;
+  claim: string;
+  reason: string;
+}
+
+interface ReassessmentData {
+  id: number;
+  original_score: number;
+  new_score: number;
+  new_grade?: string;
+  score_improvement: number;
+  resolved_gaps: ReassessmentGap[];
+  outstanding_gaps: ReassessmentGap[];
+  missing_org_info: MissingOrgInfo[];
+  disclaimer: string;
+}
 
 interface PolicyRecord {
   id: number;
@@ -19,12 +46,30 @@ interface PolicyRecord {
 export default function GeneratePolicy() {
   const { hasPaidAccess, currentFee } = useAuthStore();
   const [policies, setPolicies] = useState<PolicyRecord[]>([]);
+  const [reassessment, setReassessment] = useState<ReassessmentData | null>(null);
   const [selected, setSelected] = useState<PolicyRecord | null>(null);
+
+  const loadReassessment = async (policyId: number) => {
+    try {
+      const res = await api.get(`/api/policies/${policyId}/reassessment`);
+      setReassessment(res.data);
+    } catch {
+      setReassessment(null);
+    }
+  };
+
+  const handleSelectPolicy = (policy: any) => {
+    setSelected(policy);
+    if (policy?.id) {
+      loadReassessment(policy.id);
+    }
+  };
   const [generating, setGenerating] = useState<"external" | "internal" | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [pendingDownload, setPendingDownload] = useState<"pdf" | "docx" | null>(null);
   const editorRef = useRef<HTMLDivElement>(null);
 
   const loadPolicies = async () => {
@@ -84,15 +129,30 @@ export default function GeneratePolicy() {
     }
   };
 
-  const handleDownload = async (fmt: "pdf" | "docx") => {
+  const handleDownload = async (fmt: "pdf" | "docx", afterPayment = false) => {
     if (!selected) return;
-    const res = await api.get(`/api/policies/${selected.id}/export/${fmt}`, { responseType: "blob" });
-    const url = URL.createObjectURL(res.data);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${selected.policy_type}_policy_v${selected.version}.${fmt}`;
-    a.click();
-    URL.revokeObjectURL(url);
+    if (!hasPaidAccess && !afterPayment) {
+      setPendingDownload(fmt);
+      setCheckoutOpen(true);
+      return;
+    }
+    try {
+      const res = await api.get(`/api/policies/${selected.id}/export/${fmt}`, { responseType: "blob" });
+      const url = URL.createObjectURL(res.data);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${selected.policy_type}_policy_v${selected.version}.${fmt}`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err: unknown) {
+      const status = (err as { response?: { status?: number } })?.response?.status;
+      if (status === 402) {
+        setPendingDownload(fmt);
+        setCheckoutOpen(true);
+        return;
+      }
+      setError(`Unable to download the ${fmt.toUpperCase()} policy. Please try again.`);
+    }
   };
 
   const execFormat = (cmd: string, val?: string) => {
@@ -137,7 +197,7 @@ export default function GeneratePolicy() {
             onClick={() => setCheckoutOpen(true)}
             className="rounded-lg bg-[#008751] px-4 py-2 text-xs font-semibold text-white hover:bg-[#006B40]"
           >
-            {currentFee ? `Pay ₦${currentFee.total_amount.toLocaleString("en-NG")} to Unlock` : "Pay to Unlock"}
+            {currentFee ? `Pay â‚¦${currentFee.total_amount.toLocaleString("en-NG")} to Unlock` : "Pay to Unlock"}
           </button>
         </div>
       )}
@@ -156,14 +216,14 @@ export default function GeneratePolicy() {
               policies.map((p) => (
                 <button
                   key={p.id}
-                  onClick={() => setSelected(p)}
+                  onClick={() => handleSelectPolicy(p)}
                   className={`w-full rounded-lg border p-3 text-left transition-colors ${
                     selected?.id === p.id ? "border-[#008751] bg-[#F8FFF9]" : "border-[#D9EAE0] hover:border-[#008751]/50"
                   }`}
                 >
                   <p className="text-xs font-semibold text-[#0A2E1A] truncate">{p.title}</p>
                   <p className="mt-1 text-[11px] text-[#3B5E4A]">
-                    {p.policy_type === "external" ? "External Notice" : "Internal Policy"} · v{p.version}
+                    {p.policy_type === "external" ? "External Notice" : "Internal Policy"} Â· v{p.version}
                   </p>
                 </button>
               ))
@@ -178,7 +238,7 @@ export default function GeneratePolicy() {
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#D9EAE0] pb-4">
                 <div>
                   <h2 className="font-display text-base font-semibold text-[#0A2E1A]">{selected.title}</h2>
-                  <p className="text-xs text-[#3B5E4A]">Version {selected.version} · Citations: {(selected.citations || []).join(" · ")}</p>
+                  <p className="text-xs text-[#3B5E4A]">Version {selected.version} Â· Citations: {(selected.citations || []).join(" Â· ")}</p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
@@ -226,9 +286,116 @@ export default function GeneratePolicy() {
             </div>
           )}
         </section>
-      </div>
+      
+          {/* ── MILESTONE 2: REASSESSMENT PANEL ── */}
+          {reassessment && (
+            <div className="mt-6 rounded-xl border border-[#008751]/30 bg-[#F8FFF9] p-5">
+              <div className="flex items-center justify-between mb-3">
+                <h3 className="font-display text-sm font-semibold text-[#0A2E1A]">
+                  Automated Reassessment
+                </h3>
+                <span className="text-xs text-[#3B5E4A]">
+                  {reassessment.disclaimer}
+                </span>
+              </div>
 
-      <CheckoutModal open={checkoutOpen} onClose={() => setCheckoutOpen(false)} />
+              {/* Score comparison */}
+              <div className="grid grid-cols-3 gap-3 mb-4">
+                <div className="rounded-lg bg-white border border-[#D9EAE0] p-3 text-center">
+                  <div className="text-xs text-[#3B5E4A] mb-1">Original Score</div>
+                  <div className="text-2xl font-bold text-[#E4002B]">{reassessment.original_score}%</div>
+                </div>
+                <div className="rounded-lg bg-white border border-[#D9EAE0] p-3 text-center">
+                  <div className="text-xs text-[#3B5E4A] mb-1">Remediated Score</div>
+                  <div className="text-2xl font-bold text-[#008751]">{reassessment.new_score}%</div>
+                </div>
+                <div className="rounded-lg bg-white border border-[#D9EAE0] p-3 text-center">
+                  <div className="text-xs text-[#3B5E4A] mb-1">Improvement</div>
+                  <div className="text-2xl font-bold text-[#008751]">
+                    {reassessment.score_improvement >= 0 ? "+" : ""}{reassessment.score_improvement}
+                  </div>
+                </div>
+              </div>
+
+              {/* Resolved gaps */}
+              {reassessment.resolved_gaps.length > 0 && (
+                <div className="mb-4">
+                  <div className="text-sm font-semibold text-[#008751] mb-2">
+                    ✅ Resolved Gaps ({reassessment.resolved_gaps.length})
+                  </div>
+                  <ul className="grid grid-cols-2 gap-1 text-xs text-[#0A2E1A]">
+                    {reassessment.resolved_gaps.map((g, i) => (
+                      <li key={i} className="flex items-start gap-1">
+                        <span className="text-[#008751]">✓</span>
+                        <span>{g.control}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Outstanding gaps */}
+              {reassessment.outstanding_gaps.length > 0 && (
+                <div className="mb-4">
+                  <div className="text-sm font-semibold text-[#B45309] mb-2">
+                    ⚠️ Outstanding Gaps ({reassessment.outstanding_gaps.length})
+                  </div>
+                  <ul className="space-y-1 text-xs text-[#0A2E1A]">
+                    {reassessment.outstanding_gaps.map((g, i) => (
+                      <li key={i} className="flex items-start gap-1">
+                        <span className="text-[#B45309]">•</span>
+                        <span>
+                          <strong>{g.control}</strong> [{g.status} · {g.risk} Risk · {g.ndpa_ref}]
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Missing org info */}
+              {reassessment.missing_org_info.length > 0 && (
+                <div className="mb-4">
+                  <div className="text-sm font-semibold text-[#B45309] mb-2">
+                    ⚠️ Missing Org Info ({reassessment.missing_org_info.length})
+                  </div>
+                  <ul className="space-y-1 text-xs text-[#0A2E1A]">
+                    {reassessment.missing_org_info.map((item, i) => (
+                      <li key={i} className="flex items-start gap-1">
+                        <span className="text-[#B45309]">•</span>
+                        <span>
+                          <strong>[{item.type}]</strong> {item.claim} — {item.reason}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Fix remaining gaps button */}
+              {reassessment.outstanding_gaps.length > 0 && (
+                <button
+                  onClick={() => {/* TODO: trigger another fix */}}
+                  className="w-full rounded-lg bg-[#008751] px-4 py-2 text-sm font-semibold text-white hover:bg-[#006B40]"
+                >
+                  Fix Remaining Gaps
+                </button>
+              )}
+            </div>
+          )}</div>
+
+      <CheckoutModal
+        open={checkoutOpen}
+        onClose={() => setCheckoutOpen(false)}
+        onSuccess={async () => {
+          if (pendingDownload) {
+            const requestedFormat = pendingDownload;
+            setPendingDownload(null);
+            setCheckoutOpen(false);
+            await handleDownload(requestedFormat, true);
+          }
+        }}
+      />
     </WorkspaceLayout>
   );
 }

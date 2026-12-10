@@ -269,6 +269,34 @@ export default function Admin() {
     await loadAll();
   };
 
+  const handleResetPaymentAccess = async (org: any) => {
+    if (!org.has_paid_access) {
+      setNotice(`${org.name} is already in the unpaid state.`);
+      return;
+    }
+    const confirmed = window.confirm(
+      `Reset payment access for ${org.name}? This will block policy generation, assessments and protected downloads. Existing payment records and receipts will be preserved.`
+    );
+    if (!confirmed) return;
+
+    const reason = window.prompt("Enter the administrative reason for resetting payment access:");
+    if (reason === null) return;
+    if (reason.trim().length < 5) {
+      setError("Please provide a reason of at least 5 characters.");
+      return;
+    }
+
+    setError(null);
+    setNotice(null);
+    try {
+      await api.post(`/api/admin/orgs/${org.id}/reset-payment-access`, { reason: reason.trim() });
+      setNotice(`Payment access for ${org.name} has been reset. Payment history was preserved.`);
+      await loadAll();
+    } catch (err) {
+      setError((err as { response?: { data?: { error?: string } } })?.response?.data?.error || "Failed to reset payment access.");
+    }
+  };
+
   const handleRefund = async (ref: string) => {
     await api.post(`/api/payments/${ref}/refund`);
     setNotice(`Payment ${ref} marked refunded.`);
@@ -702,7 +730,8 @@ export default function Admin() {
                 <th className="py-2 pr-4">Policies</th>
                 <th className="py-2 pr-4">Latest Score</th>
                 <th className="py-2 pr-4">Fee Override</th>
-                <th className="py-2">Action</th>
+                <th className="py-2 pr-4">Payment Access</th>
+                <th className="py-2">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#D9EAE0]">
@@ -716,10 +745,27 @@ export default function Admin() {
                   <td className="py-3 pr-4 font-mono">
                     {o.fee_override_amount !== null ? `₦${o.fee_override_amount.toLocaleString("en-NG")}` : "Standard Tier"}
                   </td>
+                  <td className="py-3 pr-4">
+                    <span className={o.has_paid_access ? "font-semibold text-[#008751]" : "font-semibold text-[#E4002B]"}>
+                      {o.has_paid_access ? "Paid & Active" : "Unpaid"}
+                    </span>
+                  </td>
                   <td className="py-3">
-                    <button onClick={() => handleOverride(o.id)} className="font-semibold text-[#008751] hover:underline">
-                      Override Fee
-                    </button>
+                    <div className="flex flex-col items-start gap-2">
+                      <button onClick={() => handleOverride(o.id)} className="font-semibold text-[#008751] hover:underline">
+                        Override Fee
+                      </button>
+                      {o.has_paid_access ? (
+                        <button
+                          onClick={() => handleResetPaymentAccess(o)}
+                          className="font-semibold text-[#E4002B] hover:underline"
+                        >
+                          Reset Payment Access
+                        </button>
+                      ) : (
+                        <span className="text-[#6B7280]">Access already unpaid</span>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}

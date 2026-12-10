@@ -120,7 +120,7 @@ function calculateFee(staffCount: number, feeItemId: number, overrideAmount: num
     vat,
     total_amount,
     currency: "NGN",
-    breakdown: `Base: â‚¦${amount.toLocaleString("en-NG")} (${tierMatched}) + VAT (7.5%): â‚¦${vat.toLocaleString("en-NG")}`,
+    breakdown: `Base: Ã¢â€šÂ¦${amount.toLocaleString("en-NG")} (${tierMatched}) + VAT (7.5%): Ã¢â€šÂ¦${vat.toLocaleString("en-NG")}`,
   };
 }
 
@@ -132,6 +132,8 @@ function getPaymentMode(): "mock" | "paystack" {
 
 function orgHasPaidAccess(orgId: number | null): boolean {
   if (!orgId) return false;
+  const revoked = db.prepare("SELECT org_id FROM org_payment_access_revocations WHERE org_id = ?").get(orgId);
+  if (revoked) return false;
   const row = db.prepare("SELECT id FROM payments WHERE org_id = ? AND status = 'success' LIMIT 1").get(orgId);
   return Boolean(row);
 }
@@ -345,7 +347,7 @@ app.put("/api/org/me", requireAuth, (req: AuthedRequest, res) => {
   res.json({
     updated: true,
     staff_changed_message: staffFeeChanged
-      ? `Your staff count changed (${prevStaff} â†’ ${newStaff}), your fee updated from â‚¦${prevFee.amount.toLocaleString("en-NG")} to â‚¦${newFee.amount.toLocaleString("en-NG")} for your next checkout.`
+      ? `Your staff count changed (${prevStaff} Ã¢â€ â€™ ${newStaff}), your fee updated from Ã¢â€šÂ¦${prevFee.amount.toLocaleString("en-NG")} to Ã¢â€šÂ¦${newFee.amount.toLocaleString("en-NG")} for your next checkout.`
       : null,
     current_fee: newFee,
   });
@@ -412,8 +414,8 @@ async function handlePolicyGeneration(req: AuthedRequest, res: express.Response,
     const version = (latest?.v || 0) + 1;
     const title =
       policyType === "external"
-        ? `External Privacy Policy â€” ${org.name}`
-        : `Internal Data Protection Policy â€” ${org.name}`;
+        ? `External Privacy Policy Ã¢â‚¬â€ ${org.name}`
+        : `Internal Data Protection Policy Ã¢â‚¬â€ ${org.name}`;
 
     const cloudPdf = `https://res.cloudinary.com/edo-mcde/raw/authenticated/copilot/policies/${orgId}/${policyType}_v${version}.pdf`;
     const cloudDocx = `https://res.cloudinary.com/edo-mcde/raw/authenticated/copilot/policies/${orgId}/${policyType}_v${version}.docx`;
@@ -474,6 +476,15 @@ app.get("/api/policies/:id/export/:fmt", requireAuth, async (req: AuthedRequest,
 
   if (!row || (req.user?.role !== "super_admin" && row.org_id !== req.user?.org_id)) {
     res.status(404).json({ error: "Policy not found." });
+    return;
+  }
+
+  if (req.user?.role !== "super_admin" && !orgHasPaidAccess(row.org_id)) {
+    res.status(402).json({ error: "Payment required to download policy exports." });
+    return;
+  }
+  if (fmt !== "pdf" && fmt !== "docx") {
+    res.status(400).json({ error: "Unsupported export format. Use pdf or docx." });
     return;
   }
 
@@ -598,6 +609,84 @@ app.post("/api/assessments/upload", requireAuth, uploadDocs.single("file"), asyn
   }
 });
 
+function detectMissingOrgInfo(policyHtml: string, orgProfile: Record<string, unknown>): Array<{type: string; claim: string; reason: string}> {
+  const issues: Array<{type: string; claim: string; reason: string}> = [];
+  const lowerHtml = policyHtml.toLowerCase();
+  const profileStr = JSON.stringify(orgProfile).toLowerCase();
+
+  // Named third-party providers
+  const providers = ["paystack", "nibss", "aws", "google cloud", "azure", "flutterwave", "monnify", "remita"];
+  for (const p of providers) {
+    if (lowerHtml.includes(p) && !profileStr.includes(p)) {
+      issues.push({
+        type: "named_provider",
+        claim: p.toUpperCase(),
+        reason: `Policy mentions "${p}" but organisation profile does not list it as a processor.`,
+      });
+    }
+  }
+
+  // Retention periods
+  const retentionMatches = policyHtml.match(/\b(\d+)\s*(years?|months?)\b/gi);
+  if (retentionMatches && !profileStr.includes("retention")) {
+    const unique = Array.from(new Set(retentionMatches.map(m => m.toLowerCase())));
+    for (const m of unique.slice(0, 3)) {
+      issues.push({
+        type: "retention_period",
+        claim: m,
+        reason: `Policy states specific retention period "${m}" but organisation profile has no documented retention policy.`,
+      });
+    }
+  }
+
+  // Certifications
+  const certMatches = policyHtml.match(/\b(ISO\s*\d+|SOC\s*\d+|PCI\s*DSS)\b/gi);
+  if (certMatches) {
+    for (const c of Array.from(new Set(certMatches))) {
+      if (!profileStr.includes(c.toLowerCase())) {
+        issues.push({
+          type: "certification",
+          claim: c,
+          reason: `Policy claims "${c}" certification but organisation profile has no supporting evidence.`,
+        });
+      }
+    }
+  }
+
+  // Cloud locations
+  const cloudMatches = policyHtml.match(/\b(AWS|Azure|Google Cloud)\s+\(([^)]+)\)/gi);
+  if (cloudMatches) {
+    for (const c of Array.from(new Set(cloudMatches))) {
+      const locationMatch = c.match(/\(([^)]+)\)/);
+      const location = locationMatch ? locationMatch[1].toLowerCase() : "";
+      if (location && !profileStr.includes(location)) {
+        issues.push({
+          type: "cloud_location",
+          claim: c,
+          reason: `Policy specifies cloud location "${c}" but organisation profile may not confirm this location.`,
+        });
+      }
+    }
+  }
+
+  return issues;
+}
+
+function stripHtmlToText(html: string): string {
+  return (html || "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|h1|h2|h3|h4|li|tr|div)>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 app.post("/api/assessments/:id/apply-fix", requireAuth, async (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
   const assessment = db.prepare("SELECT * FROM assessments WHERE id = ?").get(id) as
@@ -607,6 +696,11 @@ app.post("/api/assessments/:id/apply-fix", requireAuth, async (req: AuthedReques
         policy_type: string;
         extracted_text: string;
         gaps_json: string;
+        overall_score: number;
+        grade: string;
+        domain_scores_json: string;
+        clause_comparisons_json: string;
+        remediation_json: string;
       }
     | undefined;
   if (!assessment || (req.user?.role !== "super_admin" && assessment.org_id !== req.user?.org_id)) {
@@ -614,6 +708,10 @@ app.post("/api/assessments/:id/apply-fix", requireAuth, async (req: AuthedReques
     return;
   }
 
+  if (req.user?.role !== "super_admin" && !orgHasPaidAccess(assessment.org_id)) {
+    res.status(402).json({ error: "Payment required to unlock policy remediation." });
+    return;
+  }
   const org = db.prepare("SELECT * FROM organisations WHERE id = ?").get(assessment.org_id) as Record<string, unknown>;
   try {
     const fixedHtml = await applyAssessmentFixesWithRag(
@@ -622,22 +720,129 @@ app.post("/api/assessments/:id/apply-fix", requireAuth, async (req: AuthedReques
       JSON.parse(assessment.gaps_json || "[]"),
       assessment.policy_type
     );
-    const title = `Remediated ${assessment.policy_type === "external" ? "External Privacy" : "Internal Data Protection"} Policy â€” ${org.name}`;
+    const title = `Remediated ${assessment.policy_type === "external" ? "External Privacy" : "Internal Data Protection"} Policy \u2014 ${org.name}`;
     const latest = db
       .prepare("SELECT MAX(version) as v FROM policies WHERE org_id = ? AND policy_type = ?")
       .get(assessment.org_id, assessment.policy_type) as { v: number | null };
     const version = (latest?.v || 0) + 1;
-
     const ins = db
-      .prepare("INSERT INTO policies (org_id, policy_type, title, content_html, citations_json, version, status) VALUES (?, ?, ?, ?, ?, ?, 'final')")
-      .run(assessment.org_id, assessment.policy_type, title, fixedHtml, JSON.stringify(["NDPA 2023", "NDPC GAID"]), version);
+      .prepare("INSERT INTO policies (org_id, policy_type, title, content_html, citations_json, version, status) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(assessment.org_id, assessment.policy_type, title, fixedHtml, JSON.stringify(["NDPA 2023", "NDPC GAID"]), version, "draft");
     const policyId = Number(ins.lastInsertRowid);
     db.prepare("UPDATE assessments SET fixed_policy_id = ? WHERE id = ?").run(policyId, id);
     logAudit(req.user!.id, "assessment.apply_fix", req, { assessment_id: id, policy_id: policyId });
-    res.json({ policy_id: policyId, title, version, content_html: fixedHtml });
+
+    // ── MILESTONE 2: AUTO-REASSESS THE REMEDIATED POLICY ──
+    let reassessmentData: any = null;
+    try {
+      const { assessPolicyWithRag } = await import("./server/gemini.ts");
+      const plainText = stripHtmlToText(fixedHtml);
+      const fullOrgProfile = {
+        name: org.name,
+        sector: org.sector,
+        ...JSON.parse(String(org.profile_json || "{}")),
+      };
+      // Retry-wrapped reassessment to survive 503 spikes
+      const { callAIWithRetry } = await import("./server/gemini.ts").then(m => ({ callAIWithRetry: (m as any).callAIWithRetry })).catch(() => ({ callAIWithRetry: null }));
+      // Fallback: if callAIWithRetry not exported, use direct call
+      const reassessment = await (async () => {
+        const geminiModule = await import("./server/gemini.ts");
+        if (typeof (geminiModule as any).callAIWithRetry === "function") {
+          return (geminiModule as any).callAIWithRetry(
+            () => geminiModule.assessPolicyWithRag(fullOrgProfile, plainText, assessment.policy_type),
+            { maxAttempts: 4, baseDelayMs: 3000, label: "reassessment" }
+          );
+        }
+        return geminiModule.assessPolicyWithRag(fullOrgProfile, plainText, assessment.policy_type);
+      })();
+
+      const originalGaps = JSON.parse(assessment.gaps_json || "[]") as Array<{ control: string; [key: string]: unknown }>;
+      const newGaps = reassessment.gaps || [];
+      const originalGapKeys = new Set(originalGaps.map((g: { control?: string }) => String(g.control || "").toLowerCase()));
+      const newGapKeys = new Set(newGaps.map((g: { control?: string }) => String(g.control || "").toLowerCase()));
+
+      const resolvedGaps = originalGaps.filter((g: { control?: string }) => !newGapKeys.has(String(g.control || "").toLowerCase()));
+      const outstandingGaps = newGaps.filter((g: { control?: string }) => originalGapKeys.has(String(g.control || "").toLowerCase()));
+      const missingOrgInfo = detectMissingOrgInfo(fixedHtml, fullOrgProfile);
+
+      const scoreImprovement = Number(reassessment.overall_score || 0) - Number(assessment.overall_score || 0);
+
+      const reIns = db.prepare(
+        `INSERT INTO policy_reassessments
+          (original_assessment_id, remediated_policy_id, original_score, new_score, score_improvement,
+           resolved_gaps_json, outstanding_gaps_json, missing_org_info_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+      ).run(
+        id,
+        policyId,
+        Number(assessment.overall_score || 0),
+        Number(reassessment.overall_score || 0),
+        scoreImprovement,
+        JSON.stringify(resolvedGaps),
+        JSON.stringify(outstandingGaps),
+        JSON.stringify(missingOrgInfo)
+      );
+
+      // Auto-publish if quality is high enough
+      const qualityAchieved = 
+        Number(reassessment?.overall_score ?? 0) >= 95 &&
+        outstandingGaps.length === 0 &&
+        missingOrgInfo.length === 0;
+      
+      if (qualityAchieved) {
+        db.prepare("UPDATE policies SET status = 'final' WHERE id = ?").run(policyId);
+        console.log(`[Milestone2] Policy #${policyId} auto-published (score ${reassessment.overall_score}%, 0 gaps, 0 missing info)`);
+      }
+
+      reassessmentData = {
+        id: Number(reIns.lastInsertRowid),
+        original_score: Number(assessment.overall_score || 0),
+        new_score: Number(reassessment.overall_score || 0),
+        new_grade: reassessment.grade,
+        score_improvement: scoreImprovement,
+        resolved_gaps: resolvedGaps,
+        outstanding_gaps: outstandingGaps,
+        missing_org_info: missingOrgInfo,
+        disclaimer: "Automated reassessment - not a legal certification. Verify all claims before publication.",
+      };
+      logAudit(req.user!.id, "assessment.reassess", req, { assessment_id: id, policy_id: policyId, new_score: reassessment.overall_score });
+    } catch (reassessErr) {
+      console.error("[Milestone2] Reassessment failed:", reassessErr);
+      // Don't fail the whole request - policy was still created
+    }
+
+    res.json({ policy_id: policyId, title, version, content_html: fixedHtml, reassessment: reassessmentData });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : "Failed to apply automated fix." });
   }
+});
+
+app.get("/api/policies/:id/reassessment", requireAuth, (req: AuthedRequest, res) => {
+  const policyId = Number(req.params.id);
+  if (!policyId || Number.isNaN(policyId)) {
+    return res.status(400).json({ error: "Invalid policy ID." });
+  }
+  const policy = db.prepare("SELECT org_id FROM policies WHERE id = ?").get(policyId) as { org_id: number } | undefined;
+  if (!policy || (req.user?.role !== "super_admin" && policy.org_id !== req.user?.org_id)) {
+    return res.status(404).json({ error: "Policy not found or not authorised." });
+  }
+  const reassessment = db.prepare(
+    "SELECT * FROM policy_reassessments WHERE remediated_policy_id = ? ORDER BY id DESC LIMIT 1"
+  ).get(policyId) as any;
+  if (!reassessment) {
+    return res.status(404).json({ error: "No reassessment found for this policy." });
+  }
+  res.json({
+    id: reassessment.id,
+    original_score: reassessment.original_score,
+    new_score: reassessment.new_score,
+    score_improvement: reassessment.score_improvement,
+    resolved_gaps: JSON.parse(reassessment.resolved_gaps_json || "[]"),
+    outstanding_gaps: JSON.parse(reassessment.outstanding_gaps_json || "[]"),
+    missing_org_info: JSON.parse(reassessment.missing_org_info_json || "[]"),
+    created_at: reassessment.created_at,
+    disclaimer: "Automated reassessment — not a legal certification. Verify all claims before publication.",
+  });
 });
 
 app.get("/api/assessments/:id/report", requireAuth, async (req: AuthedRequest, res) => {
@@ -647,6 +852,10 @@ app.get("/api/assessments/:id/report", requireAuth, async (req: AuthedRequest, r
     .get(id) as Record<string, unknown> | undefined;
   if (!row || (req.user?.role !== "super_admin" && Number(row.org_id) !== req.user?.org_id)) {
     res.status(404).json({ error: "Assessment not found." });
+    return;
+  }
+  if (req.user?.role !== "super_admin" && !orgHasPaidAccess(Number(row.org_id))) {
+    res.status(402).json({ error: "Payment required to download assessment reports." });
     return;
   }
   const pdf = await buildAssessmentReportPdfBuffer(String(row.org_name), {
@@ -840,7 +1049,7 @@ app.post("/api/payments/initialize", requireAuth, async (req: AuthedRequest, res
     return;
   }
 
-  // Always recalculate server-side â€” never trust frontend totals
+  // Always recalculate server-side Ã¢â‚¬â€ never trust frontend totals
   const calc = calculateFee(org.number_of_staff, feeItemId, org.fee_override_amount, org.fee_override_reason);
   if (!calc) {
     res.status(404).json({ error: "Fee item not found." });
@@ -866,6 +1075,9 @@ app.post("/api/payments/initialize", requireAuth, async (req: AuthedRequest, res
       status,
       status === "success" ? new Date().toISOString() : null
     );
+    if (status === "success") {
+      db.prepare("DELETE FROM org_payment_access_revocations WHERE org_id = ?").run(orgId);
+    }
     logAudit(req.user!.id, "payments.mock_checkout", req, { reference: ref, status, total_amount: calc.total_amount });
     res.json({ mode: "mock", status, reference: ref, breakdown: calc });
     return;
@@ -928,6 +1140,7 @@ app.get("/api/payments/verify/:reference", requireAuth, async (req: AuthedReques
   const verifyJson = (await verifyRes.json()) as { data?: { status: string; amount: number } };
   if (verifyJson.data?.status === "success" && Number(verifyJson.data.amount) === payment.total_amount * 100) {
     db.prepare("UPDATE payments SET status = 'success', paid_at = datetime('now') WHERE id = ?").run(payment.id);
+    db.prepare("DELETE FROM org_payment_access_revocations WHERE org_id = ?").run(payment.org_id);
     logAudit(req.user!.id, "payments.verify_success", req, { reference: ref });
     res.json({ reference: ref, status: "success" });
     return;
@@ -952,6 +1165,10 @@ app.post("/api/payments/webhook", (req, res) => {
       | undefined;
     if (payment && payment.status !== "success" && amountKobo === payment.total_amount * 100) {
       db.prepare("UPDATE payments SET status = 'success', paid_at = datetime('now') WHERE id = ?").run(payment.id);
+      const paymentOrg = db.prepare("SELECT org_id FROM payments WHERE id = ?").get(payment.id) as { org_id: number } | undefined;
+      if (paymentOrg) {
+        db.prepare("DELETE FROM org_payment_access_revocations WHERE org_id = ?").run(paymentOrg.org_id);
+      }
     }
   }
   res.json({ received: true });
@@ -1230,8 +1447,14 @@ app.get("/api/admin/dashboard", requireAdmin, (_req, res) => {
 app.get("/api/admin/orgs", requireAdmin, (_req, res) => {
   const rows = db
     .prepare(
-      `SELECT o.*, (SELECT COUNT(*) FROM policies p WHERE p.org_id = o.id) as policy_count,
-              (SELECT MAX(overall_score) FROM assessments a WHERE a.org_id = o.id) as latest_score
+      `SELECT o.*,
+              (SELECT COUNT(*) FROM policies p WHERE p.org_id = o.id) as policy_count,
+              (SELECT MAX(overall_score) FROM assessments a WHERE a.org_id = o.id) as latest_score,
+              CASE
+                WHEN EXISTS (SELECT 1 FROM payments p WHERE p.org_id = o.id AND p.status = 'success')
+                 AND NOT EXISTS (SELECT 1 FROM org_payment_access_revocations r WHERE r.org_id = o.id)
+                THEN 1 ELSE 0
+              END as has_paid_access
        FROM organisations o ORDER BY o.created_at DESC`
     )
     .all();
@@ -1245,6 +1468,44 @@ app.post("/api/admin/orgs/:id/fee-override", requireAdmin, (req: AuthedRequest, 
   db.prepare("UPDATE organisations SET fee_override_amount = ?, fee_override_reason = ? WHERE id = ?").run(amount, reason, orgId);
   logAudit(req.user!.id, "admin.fee_override", req, { org_id: orgId, amount, reason });
   res.json({ updated: true, org_id: orgId, fee_override_amount: amount, fee_override_reason: reason });
+});
+
+app.post("/api/admin/orgs/:id/reset-payment-access", requireAdmin, (req: AuthedRequest, res) => {
+  const orgId = Number(req.params.id);
+  if (!Number.isSafeInteger(orgId) || orgId <= 0) {
+    res.status(400).json({ error: "A valid organisation ID is required." });
+    return;
+  }
+
+  const org = db.prepare("SELECT id, name FROM organisations WHERE id = ?").get(orgId) as
+    | { id: number; name: string }
+    | undefined;
+  if (!org) {
+    res.status(404).json({ error: "Organisation not found." });
+    return;
+  }
+
+  const reason = String(req.body?.reason || "").trim();
+  if (!reason || reason.length < 5 || reason.length > 500) {
+    res.status(400).json({ error: "Please provide a reason between 5 and 500 characters." });
+    return;
+  }
+
+  db.prepare(
+    `INSERT INTO org_payment_access_revocations (org_id, revoked_by, reason, revoked_at)
+     VALUES (?, ?, ?, datetime('now'))
+     ON CONFLICT(org_id) DO UPDATE SET
+       revoked_by = excluded.revoked_by,
+       reason = excluded.reason,
+       revoked_at = excluded.revoked_at`
+  ).run(orgId, req.user!.id, reason);
+
+  logAudit(req.user!.id, "admin.reset_payment_access", req, {
+    org_id: orgId,
+    organisation_name: org.name,
+    reason,
+  });
+  res.json({ updated: true, org_id: orgId, has_paid_access: false });
 });
 
 app.get("/api/admin/source-docs", requireAdmin, (_req, res) => {
@@ -1300,9 +1561,9 @@ app.post("/api/admin/source-docs", requireAdmin, uploadDocs.single("file"), asyn
       .run(title, docType, cloudUrl, publicId, version, req.user!.id);
     const docId = Number(ins.lastInsertRowid);
 
-        // Enhanced chunker — mirrors Flask's app/services/rag.py logic
-    // Handles: PART I/IV, Section 24, Article 5, Chapter 2, numbered headings, §
-    const headingRegex = /^[ \t]*(?:(?:PART|Part)\s+(?:[IVXLCDM]+|\d+)|(?:SECTION|Section|§)\s+\d+[A-Za-z]?|(?:ARTICLE|Article)\s+(?:\d+|[IVXLCDM]+)|(?:CHAPTER|Chapter)\s+\d+|\d{1,3}\.\s+[A-Z][a-z])/m;
+        // Enhanced chunker â€” mirrors Flask's app/services/rag.py logic
+    // Handles: PART I/IV, Section 24, Article 5, Chapter 2, numbered headings, Â§
+    const headingRegex = /^[ \t]*(?:(?:PART|Part)\s+(?:[IVXLCDM]+|\d+)|(?:SECTION|Section|Â§)\s+\d+[A-Za-z]?|(?:ARTICLE|Article)\s+(?:\d+|[IVXLCDM]+)|(?:CHAPTER|Chapter)\s+\d+|\d{1,3}\.\s+[A-Z][a-z])/m;
     
     let segments: string[] = [];
     const headingMatches: { index: number, ref: string }[] = [];
@@ -1322,7 +1583,7 @@ app.post("/api/admin/source-docs", requireAdmin, uploadDocs.single("file"), asyn
         if (body.length > 20) segments.push(body);
       }
     } else {
-      // Paragraph fallback — split on blank lines, accumulate to 1500 chars
+      // Paragraph fallback â€” split on blank lines, accumulate to 1500 chars
       const paragraphs = rawText.split(/\n\s*\n/).filter((p) => p.trim().length > 0);
       let buffer: string[] = [];
       let bufLen = 0;
@@ -1341,7 +1602,7 @@ app.post("/api/admin/source-docs", requireAdmin, uploadDocs.single("file"), asyn
     const insertChunk = db.prepare("INSERT INTO document_chunks (source_document_id, section_ref, content) VALUES (?, ?, ?)");
     let count = 0;
     for (const seg of segments.slice(0, 200)) {
-      const m = seg.match(/^[ \t]*((?:(?:PART|Part)\s+(?:[IVXLCDM]+|\d+)|(?:SECTION|Section|§)\s+\d+[A-Za-z]?|(?:ARTICLE|Article)\s+(?:\d+|[IVXLCDM]+)|(?:CHAPTER|Chapter)\s+\d+|\d{1,3}\.\s+[A-Z][a-z])[^\n]*)/m);
+      const m = seg.match(/^[ \t]*((?:(?:PART|Part)\s+(?:[IVXLCDM]+|\d+)|(?:SECTION|Section|Â§)\s+\d+[A-Za-z]?|(?:ARTICLE|Article)\s+(?:\d+|[IVXLCDM]+)|(?:CHAPTER|Chapter)\s+\d+|\d{1,3}\.\s+[A-Z][a-z])[^\n]*)/m);
       const ref = m ? m[1].slice(0, 100) : `${title} Clause ${count + 1}`;
       insertChunk.run(docId, ref, seg.trim().slice(0, 1500));
       count++;

@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
+﻿import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import bcrypt from "bcryptjs";
@@ -170,6 +170,13 @@ export function initDatabase() {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS org_payment_access_revocations (
+      org_id INTEGER PRIMARY KEY REFERENCES organisations(id) ON DELETE CASCADE,
+      revoked_by INTEGER,
+      reason TEXT NOT NULL,
+      revoked_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE TABLE IF NOT EXISTS audit_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       user_id INTEGER,
@@ -183,6 +190,21 @@ export function initDatabase() {
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
+    );
+  `);
+  // Milestone 2: Policy Reassessments (separate from seedInitialData)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS policy_reassessments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      original_assessment_id INTEGER NOT NULL,
+      remediated_policy_id INTEGER NOT NULL,
+      original_score INTEGER NOT NULL,
+      new_score INTEGER NOT NULL,
+      score_improvement INTEGER NOT NULL,
+      resolved_gaps_json TEXT NOT NULL,
+      outstanding_gaps_json TEXT NOT NULL,
+      missing_org_info_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
     );
   `);
 
@@ -250,6 +272,8 @@ function seedInitialData() {
     "enable_mock_payment",
     (process.env.PAYMENT_MODE || "mock") === "mock" ? "true" : "false"
   );
+
+    // Milestone 2: policy_reassessments now created in initDatabase()
   db.prepare("INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)").run("enable_vat", "true");
 
   // Seed Organisations
@@ -446,7 +470,7 @@ function seedInitialData() {
      VALUES (?, 'external', ?, ?, ?, 1, 'final')`
   ).run(
     Number(org1.lastInsertRowid),
-    "External Privacy Policy — Benin Digital Ventures Ltd",
+    "External Privacy Policy â€” Benin Digital Ventures Ltd",
     `<h2>1. Who We Are</h2><p>Benin Digital Ventures Ltd (RC-1849201), headquartered at 14 Sapele Road, Benin City, Edo State, acts as both a Data Controller and Data Processor under the Nigeria Data Protection Act (NDPA) 2023 [NDPA Section 24(1)-(3)].</p><h2>2. Data Protection Officer (DPO)</h2><p>Our designated Data Protection Officer is Osagie Ighodaro, reachable at dpo@benintech.ng or +2348030001122 [NDPA Section 32].</p><h2>3. Personal Data We Collect & Lawful Bases</h2><p>We collect Name, Email, Phone, BVN, NIN, Financial, and Location data strictly for KYC verification, wallet settlements, and regulatory reporting pursuant to contract performance and legal obligations [NDPA Section 25(1)-(2), NDPA Section 27].</p><h2>4. Cross-Border Data Transfers</h2><p>Data hosted in EU cloud infrastructure is safeguarded via NDPC-approved Standard Contractual Clauses [NDPA Section 41-43].</p><h2>5. Your Rights & NDPC Complaint Channel</h2><p>You may request access, rectification, erasure, portability, or withdraw consent within 30 days [NDPA Section 34-38], or escalate concerns to the Nigeria Data Protection Commission (NDPC).</p>`,
     JSON.stringify(["NDPA Section 24(1)-(3)", "NDPA Section 25(1)-(2)", "NDPA Section 27", "NDPA Section 32", "NDPA Section 34-38", "NDPA Section 41-43"])
   );
@@ -602,7 +626,7 @@ function seedInitialData() {
      VALUES (?, ?, ?, ?, 'published', ?, ?, ?, ?)`
   );
 
-  insertPage.run("/", "Home", "Data Protection Compliance Co-Pilot — Edo State MCDE", "Official NDPA 2023 compliance portal by Edo State Ministry of Communication and Digital Economy.", 1, 1, JSON.stringify(homeBlocks), JSON.stringify(homeBlocks));
+  insertPage.run("/", "Home", "Data Protection Compliance Co-Pilot â€” Edo State MCDE", "Official NDPA 2023 compliance portal by Edo State Ministry of Communication and Digital Economy.", 1, 1, JSON.stringify(homeBlocks), JSON.stringify(homeBlocks));
 
   const aboutBlocks = [
     {
@@ -621,7 +645,7 @@ function seedInitialData() {
       props: { title: "Live Edo State Compliance Benchmark", description: "Real-time aggregate performance across onboarded Edo organisations." },
     },
   ];
-  insertPage.run("/about-ndpa", "About NDPA", "About NDPA 2023 — Edo State Compliance Co-Pilot", "Overview of Nigeria Data Protection Act 2023 and NDPC GAID requirements.", 1, 2, JSON.stringify(aboutBlocks), JSON.stringify(aboutBlocks));
+  insertPage.run("/about-ndpa", "About NDPA", "About NDPA 2023 â€” Edo State Compliance Co-Pilot", "Overview of Nigeria Data Protection Act 2023 and NDPC GAID requirements.", 1, 2, JSON.stringify(aboutBlocks), JSON.stringify(aboutBlocks));
 
   const msmeBlocks = [
     {
@@ -640,7 +664,7 @@ function seedInitialData() {
       props: { title: "Transparent Staff-Based Compliance Pricing" },
     },
   ];
-  insertPage.run("/for-msmes", "For MSMEs", "NDPA Compliance for MSMEs — Edo State MCDE", "Tailored data protection tools and pricing for Edo MSMEs.", 1, 3, JSON.stringify(msmeBlocks), JSON.stringify(msmeBlocks));
+  insertPage.run("/for-msmes", "For MSMEs", "NDPA Compliance for MSMEs â€” Edo State MCDE", "Tailored data protection tools and pricing for Edo MSMEs.", 1, 3, JSON.stringify(msmeBlocks), JSON.stringify(msmeBlocks));
 
   const faqBlocks = [
     {
@@ -657,5 +681,5 @@ function seedInitialData() {
       },
     },
   ];
-  insertPage.run("/faq", "FAQs", "Frequently Asked Questions — Edo Compliance Co-Pilot", "Answers on NDPA 2023, pricing tiers, and policy generation.", 1, 4, JSON.stringify(faqBlocks), JSON.stringify(faqBlocks));
+  insertPage.run("/faq", "FAQs", "Frequently Asked Questions â€” Edo Compliance Co-Pilot", "Answers on NDPA 2023, pricing tiers, and policy generation.", 1, 4, JSON.stringify(faqBlocks), JSON.stringify(faqBlocks));
 }

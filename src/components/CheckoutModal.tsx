@@ -15,10 +15,12 @@ export function CheckoutModal({
   open,
   onClose,
   initialFeeItemId,
+  onSuccess,
 }: {
   open: boolean;
   onClose: () => void;
   initialFeeItemId?: number;
+  onSuccess?: () => void | Promise<void>;
 }) {
   const { org, fetchOrgContext } = useAuthStore();
   const [feeItems, setFeeItems] = useState<FeeItemOption[]>([]);
@@ -71,6 +73,7 @@ export function CheckoutModal({
         setResult({ status: res.data.status, reference: res.data.reference, mode: "mock" });
         if (res.data.status === "success") {
           await fetchOrgContext();
+          await onSuccess?.();
         }
       } else if (res.data.authorization_url) {
         window.location.href = res.data.authorization_url;

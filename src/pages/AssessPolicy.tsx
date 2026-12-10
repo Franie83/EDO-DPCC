@@ -56,6 +56,7 @@ export default function AssessPolicy() {
   const [fixing, setFixing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [pendingDownload, setPendingDownload] = useState(false);
 
   const loadAssessments = async () => {
     const res = await api.get("/api/assessments");
@@ -109,15 +110,30 @@ export default function AssessPolicy() {
     }
   };
 
-  const downloadPdfReport = async () => {
+  const downloadPdfReport = async (afterPayment = false) => {
     if (!selected) return;
-    const res = await api.get(`/api/assessments/${selected.id}/report`, { responseType: "blob" });
-    const url = URL.createObjectURL(res.data);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `ndpa_assessment_${selected.id}.pdf`;
-    a.click();
-    URL.revokeObjectURL(url);
+    if (!hasPaidAccess && !afterPayment) {
+      setPendingDownload(true);
+      setCheckoutOpen(true);
+      return;
+    }
+    try {
+      const res = await api.get(`/api/assessments/${selected.id}/report`, { responseType: "blob" });
+      const url = URL.createObjectURL(res.data);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `ndpa_assessment_${selected.id}.pdf`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err: unknown) {
+      const status = (err as { response?: { status?: number } })?.response?.status;
+      if (status === 402) {
+        setPendingDownload(true);
+        setCheckoutOpen(true);
+        return;
+      }
+      setError("Unable to download the assessment report. Please try again.");
+    }
   };
 
   return (
@@ -204,7 +220,7 @@ export default function AssessPolicy() {
                   <span>{fixing ? "Rewriting Policy..." : "One-Click Fix & Rewrite"}</span>
                 </button>
                 <button
-                  onClick={downloadPdfReport}
+                  onClick={() => downloadPdfReport()}
                   className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-[#D9EAE0] px-4 py-2 text-xs font-semibold text-[#0A2E1A] hover:border-[#008751]"
                 >
                   <Download className="h-3.5 w-3.5" />
@@ -314,7 +330,17 @@ export default function AssessPolicy() {
         </div>
       )}
 
-      <CheckoutModal open={checkoutOpen} onClose={() => setCheckoutOpen(false)} />
+      <CheckoutModal
+        open={checkoutOpen}
+        onClose={() => setCheckoutOpen(false)}
+        onSuccess={async () => {
+          if (pendingDownload) {
+            setPendingDownload(false);
+            setCheckoutOpen(false);
+            await downloadPdfReport(true);
+          }
+        }}
+      />
     </WorkspaceLayout>
   );
 }
