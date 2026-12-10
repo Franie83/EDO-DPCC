@@ -1,5 +1,39 @@
 ﻿import zlib from "node:zlib";
 import PDFDocument from "pdfkit";
+
+function sanitizeText(text: string): string {
+  if (!text) return "";
+  let s = String(text);
+  // Aggressively strip any residual mojibake and non-ASCII
+  s = s
+    .replace(/Â·/g, "-")
+    .replace(/Â/g, "")
+    .replace(/â€"/g, "-")
+    .replace(/â€"/g, "-")
+    .replace(/â€™/g, "'")
+    .replace(/â€˜/g, "'")
+    .replace(/â€œ/g, '"')
+    .replace(/â€/g, '"')
+    .replace(/â€¦/g, "...")
+    .replace(/"/g, "")
+    .replace(/[""]/g, "-")
+    .replace(/·/g, "-")
+    .replace(/\u00A0/g, " ");
+  // Final fallback: replace ALL remaining non-ASCII with hyphen
+  s = s.replace(/[^\x00-\x7F]/g, "-");
+  // Clean up double hyphens and stray characters
+  s = s.replace(/-+/g, "-").replace(/-\s/g, "- ").replace(/\s-/g, " -");
+  return s;
+}
+
+// Original sanitizeTitle calls sanitizeText
+
+// Original sanitizeTitle calls sanitizeText
+
+function sanitizeTitle(title: string): string {
+  return sanitizeText(title);
+}
+
 import { Document, Packer, Paragraph, HeadingLevel, TextRun } from "docx";
 
 export async function extractTextFromPdfBuffer(buffer: Buffer): Promise<string> {
@@ -54,6 +88,8 @@ function stripHtmlLines(html: string): string[] {
     .filter(Boolean);
 }
 
+
+
 export function buildPolicyPdfBuffer(title: string, orgName: string, contentHtml: string, version: number): Promise<Buffer> {
   return new Promise((resolve) => {
     const doc = new PDFDocument({ margin: 50, size: "A4" });
@@ -67,20 +103,22 @@ export function buildPolicyPdfBuffer(title: string, orgName: string, contentHtml
     doc.moveDown(1.5);
     doc.fillColor("#008751").fontSize(9).text("AN INITIATIVE OF EDO STATE MINISTRY OF COMMUNICATION AND DIGITAL ECONOMY");
     doc.moveDown(0.4);
-    doc.fillColor("#0A2E1A").fontSize(18).text(`${title} (v${version})`);
+    doc.fillColor("#0A2E1A").fontSize(18).text(`${sanitizeTitle(title)} (v${version})`);
     doc.fillColor("#3B5E4A").fontSize(11).text(`Organisation: ${orgName}`);
     doc.moveDown(1);
 
     for (const line of stripHtmlLines(contentHtml)) {
-      doc.fillColor("#0A2E1A").fontSize(10.5).text(line, { align: "left", lineGap: 3 });
+      doc.fillColor("#0A2E1A").fontSize(10.5).text(sanitizeText(line), { align: "left", lineGap: 3 });
       doc.moveDown(0.5);
     }
 
     doc.moveDown(1.5);
-    doc.fillColor("#3B5E4A").fontSize(8.5).text("Powered by Edo State Government Â· NDPA 2023 & NDPC GAID Compliance Co-Pilot", { align: "center" });
+    doc.fillColor("#3B5E4A").fontSize(8.5).text("Powered by Edo State Government Â- NDPA 2023 & NDPC GAID Compliance Co-Pilot", { align: "center" });
     doc.end();
   });
 }
+
+
 
 export async function buildPolicyDocxBuffer(title: string, orgName: string, contentHtml: string, version: number): Promise<Buffer> {
   const lines = stripHtmlLines(contentHtml);
@@ -91,7 +129,7 @@ export async function buildPolicyDocxBuffer(title: string, orgName: string, cont
           new Paragraph({
             children: [new TextRun({ text: "An Initiative of Edo State Ministry of Communication and Digital Economy", bold: true, color: "008751", size: 18 })],
           }),
-          new Paragraph({ text: `${title} â€” ${orgName} (v${version})`, heading: HeadingLevel.HEADING_1 }),
+          new Paragraph({ text: `${sanitizeTitle(title)} — ${orgName} (v${version})`, heading: HeadingLevel.HEADING_1 }),
           ...lines.map((line) => new Paragraph({ text: line, spacing: { after: 140 } })),
           new Paragraph({
             children: [new TextRun({ text: "Powered by Edo State Government", italics: true, color: "3B5E4A", size: 18 })],
@@ -102,6 +140,8 @@ export async function buildPolicyDocxBuffer(title: string, orgName: string, cont
   });
   return Packer.toBuffer(doc);
 }
+
+
 
 export function buildAssessmentReportPdfBuffer(
   orgName: string,
@@ -123,9 +163,9 @@ export function buildAssessmentReportPdfBuffer(
     doc.rect(0, 10, doc.page.width, 3).fill("#E4002B");
 
     doc.moveDown(1.5);
-    doc.fillColor("#008751").fontSize(9).text("EDO STATE MINISTRY OF COMMUNICATION AND DIGITAL ECONOMY Â· EXECUTIVE COMPLIANCE REPORT");
+    doc.fillColor("#008751").fontSize(9).text(sanitizeText("EDO STATE MINISTRY OF COMMUNICATION AND DIGITAL ECONOMY - EXECUTIVE COMPLIANCE REPORT"));
     doc.moveDown(0.3);
-    doc.fillColor("#0A2E1A").fontSize(18).text(`NDPA 2023 Assessment â€” ${orgName}`);
+    doc.fillColor("#0A2E1A").fontSize(18).text(sanitizeText(`NDPA 2023 Assessment - ${orgName}`));
     doc.fillColor("#3B5E4A").fontSize(10).text(`Document Assessed: ${assessment.document_name}`);
     doc.moveDown(1);
 
@@ -148,20 +188,34 @@ export function buildAssessmentReportPdfBuffer(
       doc.moveDown(0.6);
     }
 
+    // Reset X to left margin (bug fix: score labels leave cursor at right edge)
+    doc.x = 45;
     doc.moveDown(1);
-    doc.fillColor("#0A2E1A").fontSize(13).text("Identified Compliance Gaps");
+    doc.fillColor("#0A2E1A").fontSize(13).text("Identified Compliance Gaps", 45, doc.y, { width: 505 });
     doc.moveDown(0.5);
     for (const gap of assessment.gaps || []) {
-      doc.fillColor("#008751").fontSize(10).text(`${gap.control} [${gap.status} Â· ${gap.risk} Risk Â· ${gap.ndpa_ref}]`);
-      doc.fillColor("#0A2E1A").fontSize(9.5).text(`Fix: ${gap.recommended_fix}`);
-      doc.moveDown(0.5);
+      doc.fillColor("#008751").fontSize(10).text(
+        sanitizeText(`${gap.control} [${gap.status} - ${gap.risk} Risk - ${gap.ndpa_ref}]`),
+        45,
+        doc.y,
+        { width: 505 }
+      );
+      doc.fillColor("#0A2E1A").fontSize(9.5).text(
+        sanitizeText(`Fix: ${gap.recommended_fix}`),
+        45,
+        doc.y,
+        { width: 505 }
+      );
+      doc.moveDown(0.8);
     }
 
     doc.moveDown(1);
-    doc.fillColor("#3B5E4A").fontSize(8.5).text("An Initiative of Edo State Ministry of Communication and Digital Economy | Powered by Edo State Government", { align: "center" });
+    doc.fillColor("#3B5E4A").fontSize(8.5).text(sanitizeText("An Initiative of Edo State Ministry of Communication and Digital Economy | Powered by Edo State Government"), { align: "center" });
     doc.end();
   });
 }
+
+
 
 export function buildReceiptPdfBuffer(
   orgName: string,
@@ -211,7 +265,7 @@ export function buildReceiptPdfBuffer(
     }
 
     doc.moveDown(2);
-    doc.fillColor("#3B5E4A").fontSize(8.5).text("An Initiative of Edo State Ministry of Communication and Digital Economy | Powered by Edo State Government", { align: "center" });
+    doc.fillColor("#3B5E4A").fontSize(8.5).text(sanitizeText("An Initiative of Edo State Ministry of Communication and Digital Economy | Powered by Edo State Government"), { align: "center" });
     doc.end();
   });
 }

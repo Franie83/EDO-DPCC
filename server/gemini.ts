@@ -2,6 +2,46 @@
 import { db } from "./db.ts";
 import { sanitizeHtml, stripPii } from "./security.ts";
 
+function sanitizeUnicode(text: string): string {
+  if (!text) return "";
+  let s = String(text);
+  // Step 1: Fix common mojibake patterns (UTF-8 read as Latin-1)
+  s = s
+    .replace(/â€"/g, "—")
+    .replace(/â€"/g, "–")
+    .replace(/â€™/g, "’")
+    .replace(/â€˜/g, "‘")
+    .replace(/â€œ/g, "\u201C")
+    .replace(/â€/g, "\u201D")
+    .replace(/â€¦/g, "…")
+    .replace(/Â·/g, "·")
+    .replace(/Â /g, " ")
+    .replace(/Â$/g, "");
+  // Step 2: Aggressive fallback — map remaining non-ASCII to ASCII equivalents
+  s = s.replace(/[^\x00-\x7F]/g, (ch) => {
+    const map: Record<string, string> = {
+      "—": "-", "–": "-", "’": "'", "‘": "'",
+      "“": '"', "”": '"', "…": "...", "·": "-",
+      "•": "*", "€": "EUR", "£": "GBP", "©": "(c)", "®": "(R)",
+      "™": "(TM)", "°": " deg", "×": "x", "÷": "/",
+      "à": "a", "á": "a", "â": "a", "ã": "a", "ä": "a", "å": "a",
+      "è": "e", "é": "e", "ê": "e", "ë": "e",
+      "ì": "i", "í": "i", "î": "i", "ï": "i",
+      "ò": "o", "ó": "o", "ô": "o", "õ": "o", "ö": "o",
+      "ù": "u", "ú": "u", "û": "u", "ü": "u",
+      "ñ": "n", "ç": "c", "ß": "ss",
+      "À": "A", "Á": "A", "Â": "A", "Ã": "A", "Ä": "A", "Å": "A",
+      "È": "E", "É": "E", "Ê": "E", "Ë": "E",
+      "Ì": "I", "Í": "I", "Î": "I", "Ï": "I",
+      "Ò": "O", "Ó": "O", "Ô": "O", "Õ": "O", "Ö": "O",
+      "Ù": "U", "Ú": "U", "Û": "U", "Ü": "U",
+      "Ñ": "N", "Ç": "C",
+    };
+    return map[ch] !== undefined ? map[ch] : "";
+  });
+  return s;
+}
+
 function computeClauseComparisonsFromGaps(gaps: any[]): Array<{ ndpa_requirement: string; your_policy: string; recommendation: string }> {
   if (!Array.isArray(gaps) || gaps.length === 0) return [];
   return gaps.map((g: any) => ({
@@ -300,7 +340,7 @@ ${context}`;
   });
 
   const rawHtml = (response.text || "").replace(/^```html\s*/i, "").replace(/```\s*$/i, "").trim();
-  const content_html = sanitizeHtml(rawHtml);
+  const content_html = sanitizeHtml(sanitizeUnicode(rawHtml));
   const citations = Array.from(new Set(chunks.map((c) => c.section_ref)));
   return { content_html, citations };
 }
@@ -531,5 +571,5 @@ ${gapSections}
 <p><em>An Initiative of Edo State Ministry of Communication and Digital Economy — Powered by Edo State Government.</em></p>`;
   }
   
-  return sanitizeHtml(rawHtml);
+  return sanitizeHtml(sanitizeUnicode(rawHtml));
 }
