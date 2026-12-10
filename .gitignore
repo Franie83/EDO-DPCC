@@ -54,3 +54,10 @@ temp/
 # Temp commit message files
 .git-commit-msg*.txt
 .git-commit-msg*.ps1
+
+# Temp commit messages
+.git-msg-*.txt
+
+# Implementation scripts (kept local)
+implement-*.ps1
+add-*-reset.ps1
