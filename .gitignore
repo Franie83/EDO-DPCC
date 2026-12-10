@@ -50,3 +50,7 @@ temp/
 .vscode/
 .idea/
 *.swp
+
+# Temp commit message files
+.git-commit-msg*.txt
+.git-commit-msg*.ps1
