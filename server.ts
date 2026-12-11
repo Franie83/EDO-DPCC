@@ -1,4 +1,4 @@
-﻿import "dotenv/config";
+import "dotenv/config";
 import crypto from "node:crypto";
 import path from "node:path";
 import express from "express";
@@ -467,6 +467,76 @@ app.put("/api/policies/:id", requireAuth, (req: AuthedRequest, res) => {
   res.json({ id, version: nextVer, content_html: cleanHtml });
 });
 
+app.delete("/api/policies/:id", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid policy ID." });
+    return;
+  }
+
+  const policy = db.prepare(
+    "SELECT id, org_id, title, version FROM policies WHERE id = ?"
+  ).get(id) as
+    | { id: number; org_id: number; title: string; version: number }
+    | undefined;
+
+  if (!policy) {
+    res.status(404).json({ error: "Policy not found." });
+    return;
+  }
+
+  try {
+    db.exec("BEGIN IMMEDIATE");
+
+    try {
+      // Preserve the original assessment and remove only its policy link.
+      db.prepare(
+        "UPDATE assessments SET fixed_policy_id = NULL WHERE fixed_policy_id = ?"
+      ).run(id);
+
+      // Remove reassessment results belonging to this generated policy.
+      db.prepare(
+        "DELETE FROM policy_reassessments WHERE remediated_policy_id = ?"
+      ).run(id);
+
+      // Delete the selected generated policy.
+      db.prepare(
+        "DELETE FROM policies WHERE id = ?"
+      ).run(id);
+
+      db.exec("COMMIT");
+    } catch (transactionError) {
+      try {
+        db.exec("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Policy deletion rollback failed:", rollbackError);
+      }
+
+      throw transactionError;
+    }
+
+    // Record the operation after the database transaction succeeds.
+    logAudit(req.user!.id, "policy.delete", req, {
+      policy_id: id,
+      org_id: policy.org_id,
+      title: policy.title,
+      version: policy.version,
+    });
+
+    res.json({
+      deleted: true,
+      policy_id: id,
+      message: "Policy deleted successfully.",
+    });
+  } catch (err) {
+    console.error("Policy deletion failed:", err);
+
+    res.status(500).json({
+      error: "Policy deletion failed. No successful deletion was confirmed.",
+    });
+  }
+});
 app.get("/api/policies/:id/export/:fmt", requireAuth, async (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
   const fmt = req.params.fmt;

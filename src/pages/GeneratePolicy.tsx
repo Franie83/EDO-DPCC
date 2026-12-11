@@ -1,6 +1,6 @@
-﻿import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import DOMPurify from "dompurify";
-import { Download, Lock, Save, FilePlus2 } from "lucide-react";
+import { Download, Lock, Save, FilePlus2, Trash2 } from "lucide-react";
 import { WorkspaceLayout } from "../components/Layout";
 import { CheckoutModal } from "../components/CheckoutModal";
 import { useAuthStore } from "../store/authStore";
@@ -44,7 +44,7 @@ interface PolicyRecord {
 }
 
 export default function GeneratePolicy() {
-  const { hasPaidAccess, currentFee } = useAuthStore();
+  const { hasPaidAccess, currentFee, user } = useAuthStore();
   const [policies, setPolicies] = useState<PolicyRecord[]>([]);
   const [reassessment, setReassessment] = useState<ReassessmentData | null>(null);
   const [selected, setSelected] = useState<PolicyRecord | null>(null);
@@ -66,6 +66,7 @@ export default function GeneratePolicy() {
   };
   const [generating, setGenerating] = useState<"external" | "internal" | null>(null);
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
@@ -129,6 +130,63 @@ export default function GeneratePolicy() {
     }
   };
 
+  const handleDeletePolicy = async () => {
+    if (!selected || user?.role !== "super_admin" || deleting) {
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `Permanently delete "${selected.title}" (version ${selected.version})?\n\n` +
+      "The policy and its reassessment result will be deleted. " +
+      "The original assessment, organisation, payments and audit history will remain. " +
+      "This action cannot be undone."
+    );
+
+    if (!confirmed) {
+      return;
+    }
+
+    setDeleting(true);
+    setError(null);
+    setNotice(null);
+
+    try {
+      const deletedId = selected.id;
+
+      await api.delete(`/api/policies/${deletedId}`);
+
+      const remaining = policies.filter(
+        (policy) => policy.id !== deletedId
+      );
+
+      setPolicies(remaining);
+
+      const nextPolicy = remaining.length > 0 ? remaining[0] : null;
+
+      setSelected(nextPolicy);
+
+      if (nextPolicy) {
+        await loadReassessment(nextPolicy.id);
+      } else {
+        setReassessment(null);
+      }
+
+      setNotice("Policy deleted successfully.");
+    } catch (err: unknown) {
+      const message =
+        (err as {
+          response?: {
+            data?: {
+              error?: string;
+            };
+          };
+        })?.response?.data?.error;
+
+      setError(message || "Failed to delete policy.");
+    } finally {
+      setDeleting(false);
+    }
+  };
   const handleDownload = async (fmt: "pdf" | "docx", afterPayment = false) => {
     if (!selected) return;
     if (!hasPaidAccess && !afterPayment) {
@@ -249,7 +307,18 @@ export default function GeneratePolicy() {
                     <Save className="h-3.5 w-3.5" />
                     <span>{saving ? "Saving..." : "Save Version"}</span>
                   </button>
-                  <button
+                  {user?.role === "super_admin" && (
+                    <button
+                      type="button"
+                      onClick={handleDeletePolicy}
+                      disabled={deleting}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#E4002B]/40 px-3 py-1.5 text-xs font-semibold text-[#E4002B] hover:bg-[#FFF5F5] disabled:opacity-50"
+                      title="Permanently delete this policy"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>{deleting ? "Deleting..." : "Delete Policy"}</span>
+                    </button>
+                  )}<button
                     onClick={() => handleDownload("pdf")}
                     className="inline-flex items-center gap-1 rounded-lg border border-[#D9EAE0] px-3 py-1.5 text-xs font-semibold text-[#0A2E1A] hover:border-[#008751]"
                   >
