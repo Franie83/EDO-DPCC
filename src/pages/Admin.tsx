@@ -4,7 +4,7 @@ import { Trash2, Upload, Plus, CheckCircle2, AlertTriangle, RotateCcw, Pencil, P
 import { WorkspaceLayout } from "../components/Layout";
 import { api } from "../lib/api";
 
-type TabKey = "overview" | "knowledge" | "fees" | "orgs" | "users" | "payments" | "audit";
+type TabKey = "overview" | "assessments" | "pages" | "knowledge" | "fees" | "orgs" | "users" | "payments" | "audit";
 
 interface TierDraft {
   min_staff: string;
@@ -20,6 +20,18 @@ export default function Admin() {
   const [securityCheck, setSecurityCheck] = useState<Record<string, any> | null>(null);
   const [mockEnabled, setMockEnabled] = useState(true);
   const [sourceDocs, setSourceDocs] = useState<any[]>([]);
+  const [assessments, setAssessments] = useState<any[]>([]);
+  const [pages, setPages] = useState<any[]>([]);
+  const [pageSearch, setPageSearch] = useState("");
+  const [pricingEditorOpen, setPricingEditorOpen] = useState(false);
+  const [savingPricingContent, setSavingPricingContent] = useState(false);
+  const [pricingContent, setPricingContent] = useState({
+    eyebrow: "MCDE Approved Fee Schedule",
+    heading: "Transparent Staff-Based Compliance Pricing",
+    introduction: "Fees automatically scale to your organisation's staff headcount. Enter your staff count below to preview your exact service fee before onboarding.",
+  });
+  const [assessmentSearch, setAssessmentSearch] = useState("");
+  const [selectedAssessmentId, setSelectedAssessmentId] = useState<number | null>(null);
   const [feeItems, setFeeItems] = useState<any[]>([]);
   const [orgs, setOrgs] = useState<any[]>([]);
   const [users, setUsers] = useState<any[]>([]);
@@ -47,7 +59,7 @@ export default function Admin() {
   const [tiers, setTiers] = useState<TierDraft[]>([{ min_staff: "1", max_staff: "", price: "", label: "" }]);
 
   const loadAll = async () => {
-    const [d, s, setRes, sd, fi, o, u, p, l] = await Promise.all([
+    const [d, s, setRes, sd, fi, o, u, p, l, a] = await Promise.all([
       api.get("/api/admin/dashboard"),
       api.get("/api/admin/security-check"),
       api.get("/api/admin/settings"),
@@ -57,6 +69,7 @@ export default function Admin() {
       api.get("/api/admin/users"),
       api.get("/api/payments"),
       api.get("/api/admin/audit-logs"),
+      api.get("/api/admin/assessments"),
     ]);
     setDashboard(d.data);
     setSecurityCheck(s.data);
@@ -67,6 +80,20 @@ export default function Admin() {
     setUsers(u.data);
     setPayments(p.data);
     setLogs(l.data);
+    setAssessments(a.data);
+    const pageResponse = await api.get("/api/admin/pages");
+    setPages([
+      ...pageResponse.data.filter((page: any) => !page.is_system_page),
+      {
+        id: "system-pricing",
+        slug: "/page/pricing",
+        title: "Pricing",
+        status: "published",
+        version_count: 0,
+        updated_at: "Protected system page",
+        is_system_page: true,
+      },
+    ]);
   };
 
   useEffect(() => {
@@ -126,11 +153,46 @@ export default function Admin() {
     }
   };
 
-  const handleDeleteKb = async (id: number) => {
+  const handleToggleKb = async (doc: any) => {
     setError(null);
-    await api.delete(`/api/admin/source-docs/${id}`);
-    setNotice("Source document removed from Knowledge Base.");
-    await loadAll();
+    setNotice(null);
+
+    try {
+      const nextActive = !Boolean(doc.is_active);
+
+      await api.patch(`/api/admin/source-docs/${doc.id}/status`, {
+        is_active: nextActive,
+      });
+
+      setNotice(
+        nextActive
+          ? "Source document activated for RAG retrieval."
+          : "Source document deactivated. Its indexed clauses remain stored."
+      );
+
+      await loadAll();
+    } catch (err: any) {
+      setError(err?.response?.data?.error || "Failed to update source document status.");
+    }
+  };
+
+  const handleDeleteKb = async (doc: any) => {
+    const confirmed = window.confirm(
+      `Permanently delete "${doc.title}" and its ${doc.chunk_count} indexed clauses? This cannot be undone.`
+    );
+
+    if (!confirmed) return;
+
+    setError(null);
+    setNotice(null);
+
+    try {
+      await api.delete(`/api/admin/source-docs/${doc.id}`);
+      setNotice("Source document and its indexed clauses permanently deleted.");
+      await loadAll();
+    } catch (err: any) {
+      setError(err?.response?.data?.error || "Failed to delete source document.");
+    }
   };
 
   const resetFeeForm = () => {
@@ -377,8 +439,147 @@ export default function Admin() {
     await loadAll();
   };
 
+  const downloadAssessmentReport = async (id: number) => {
+    setError(null);
+    try {
+      const response = await api.get(`/api/assessments/${id}/report`, {
+        responseType: "blob",
+      });
+      const url = window.URL.createObjectURL(
+        new Blob([response.data], { type: "application/pdf" })
+      );
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `assessment-report-${id}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err: unknown) {
+      setError(
+        (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+        "Unable to download the assessment report."
+      );
+    }
+  };
+
+  const handleArchiveAssessment = async (assessment: any) => {
+    const confirmed = window.confirm(
+      `Archive assessment "${assessment.document_name}" for ${assessment.org_name}? The assessment record and its related policies and reassessment history will be preserved.`
+    );
+    if (!confirmed) return;
+
+    setError(null);
+    try {
+      await api.delete(`/api/admin/assessments/${assessment.id}`);
+      setNotice(`Assessment "${assessment.document_name}" archived. Its records were preserved.`);
+      await loadAll();
+    } catch (err: unknown) {
+      setError(
+        (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+        "Failed to archive assessment."
+      );
+    }
+  };
+
+  const handleRestoreAssessment = async (assessment: any) => {
+    setError(null);
+    try {
+      await api.post(`/api/admin/assessments/${assessment.id}/restore`);
+      setNotice(`Assessment "${assessment.document_name}" restored.`);
+      await loadAll();
+    } catch (err: unknown) {
+      setError(
+        (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+        "Failed to restore assessment."
+      );
+    }
+  };
+  const handlePageStatus = async (page: any) => {
+    const nextStatus = page.status === "published" ? "draft" : "published";
+    const action = nextStatus === "published" ? "publish" : "unpublish";
+    const confirmed = window.confirm(
+      `${action === "publish" ? "Publish" : "Unpublish"} "${page.title}"?`
+    );
+    if (!confirmed) return;
+
+    setError(null);
+    setNotice(null);
+    try {
+      await api.patch(`/api/admin/pages/${page.id}/status`, { status: nextStatus });
+      setNotice(`Page "${page.title}" is now ${nextStatus}.`);
+      await loadAll();
+    } catch (err: any) {
+      setError(err?.response?.data?.error || "Could not update page publication status.");
+    }
+  };
+
+  const handleArchivePage = async (page: any) => {
+    const confirmed = window.confirm(
+      `Archive "${page.title}" (${page.slug})? It will disappear from public page listings. Its content and revision history will be retained and can be restored.`
+    );
+    if (!confirmed) return;
+
+    setError(null);
+    setNotice(null);
+    try {
+      await api.post(`/api/admin/pages/${page.id}/archive`);
+      setNotice(`Page "${page.title}" has been archived. Its revision history is preserved.`);
+      await loadAll();
+    } catch (err: any) {
+      setError(err?.response?.data?.error || "Could not archive page.");
+    }
+  };
+
+  const handleRestorePage = async (page: any) => {
+    setError(null);
+    setNotice(null);
+    try {
+      await api.post(`/api/admin/pages/${page.id}/restore`);
+      setNotice(`Page "${page.title}" has been restored.`);
+      await loadAll();
+    } catch (err: any) {
+      setError(err?.response?.data?.error || "Could not restore page.");
+    }
+  };
+
+  const handleOpenPricingEditor = async () => {
+    setError(null);
+    setNotice(null);
+
+    try {
+      const response = await api.get("/api/admin/system-pages/pricing");
+      setPricingContent({
+        eyebrow: response.data.eyebrow || "",
+        heading: response.data.heading || "",
+        introduction: response.data.introduction || "",
+      });
+      setPricingEditorOpen(true);
+    } catch (err: any) {
+      setError(err?.response?.data?.error || "Could not load Pricing page content.");
+    }
+  };
+
+  const handleSavePricingContent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+
+    setSavingPricingContent(true);
+    try {
+      await api.put("/api/admin/system-pages/pricing", pricingContent);
+      setNotice("Pricing system page content updated successfully.");
+      setPricingEditorOpen(false);
+    } catch (err: any) {
+      setError(err?.response?.data?.error || "Could not save Pricing page content.");
+    } finally {
+      setSavingPricingContent(false);
+    }
+  };
   const tabs: Array<{ key: TabKey; label: string }> = [
     { key: "overview", label: "Overview & Security" },
+    { key: "assessments", label: "Assessments" },
+    { key: "pages", label: "Pages" },
     { key: "knowledge", label: "Ground Truth Docs" },
     { key: "fees", label: "Fee Items & Tiers" },
     { key: "orgs", label: "Organisations" },
@@ -574,17 +775,38 @@ export default function Admin() {
                 <p className="py-4 text-[#3B5E4A]">No source documents uploaded yet.</p>
               ) : (
                 sourceDocs.map((d) => (
-                  <div key={d.id} className="flex items-center justify-between py-3">
-                    <div>
-                      <p className="font-semibold text-[#0A2E1A]">{d.title}</p>
+                  <div key={d.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="font-semibold text-[#0A2E1A]">{d.title}</p>
+                        <span className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
+                          d.is_active ? "bg-[#E7F5EC] text-[#008751]" : "bg-[#F3F4F6] text-[#6B7280]"
+                        }`}>
+                          {d.is_active ? "Active in RAG" : "Inactive"}
+                        </span>
+                      </div>
                       <p className="text-[#3B5E4A]">
                         {d.doc_type} · v{d.version} · {d.chunk_count} indexed clauses · {d.public_id}
                       </p>
                     </div>
-                    <button onClick={() => handleDeleteKb(d.id)} className="inline-flex items-center gap-1 text-[#E4002B] hover:underline">
-                      <Trash2 className="h-3.5 w-3.5" />
-                      <span>Delete</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleKb(d)}
+                        className="inline-flex items-center gap-1 font-semibold text-[#0A2E1A] hover:underline"
+                      >
+                        <Power className="h-3.5 w-3.5" />
+                        <span>{d.is_active ? "Deactivate" : "Activate"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteKb(d)}
+                        className="inline-flex items-center gap-1 text-[#E4002B] hover:underline"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Delete</span>
+                      </button>
+                    </div>
                   </div>
                 ))
               )}
@@ -947,6 +1169,600 @@ export default function Admin() {
             </tbody>
           </table>
         </div>
+      )}
+
+      {tab === "assessments" && (
+        <div className="space-y-5">
+          <div className="rounded-xl border border-[#D9EAE0] bg-white p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-[#0A2E1A]">Platform Assessments</h2>
+                <p className="mt-1 text-xs text-[#3B5E4A]">
+                  View assessments across organisations. Archived records remain available for restoration.
+                </p>
+              </div>
+              <span className="text-xs font-semibold text-[#3B5E4A]">
+                {assessments.length} total records
+              </span>
+            </div>
+
+            <input
+              value={assessmentSearch}
+              onChange={(e) => setAssessmentSearch(e.target.value)}
+              placeholder="Search organisation, document, policy type or grade..."
+              className="mt-4 w-full rounded-lg border border-[#D9EAE0] px-3 py-2 text-sm outline-none focus:border-[#008751]"
+            />
+          </div>
+
+          <div className="overflow-x-auto rounded-xl border border-[#D9EAE0] bg-white">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-[#D9EAE0] bg-[#F7FBF8] text-[#3B5E4A]">
+                <tr>
+                  <th className="px-4 py-3">Organisation</th>
+                  <th className="px-4 py-3">Document</th>
+                  <th className="px-4 py-3">Score</th>
+                  <th className="px-4 py-3">Grade</th>
+                  <th className="px-4 py-3">Date</th>
+                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#D9EAE0]">
+                {assessments
+                  .filter((a) =>
+                    [
+                      a.org_name,
+                      a.document_name,
+                      a.policy_type,
+                      a.grade,
+                    ].some((value) =>
+                      String(value || "").toLowerCase().includes(assessmentSearch.toLowerCase())
+                    )
+                  )
+                  .map((a) => (
+                    <tr key={a.id} className={a.deleted_at ? "bg-gray-50 text-gray-500" : ""}>
+                      <td className="px-4 py-3 font-medium">{a.org_name}</td>
+                      <td className="px-4 py-3">{a.document_name}</td>
+                      <td className="px-4 py-3 font-mono">{a.overall_score}%</td>
+                      <td className="px-4 py-3">{a.grade}</td>
+                      <td className="px-4 py-3 whitespace-nowrap">{a.created_at}</td>
+                      <td className="px-4 py-3">
+                        {a.deleted_at ? "Archived" : "Active"}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex flex-wrap items-center gap-3">
+                          <button
+                            onClick={() => setSelectedAssessmentId(
+                              selectedAssessmentId === a.id ? null : a.id
+                            )}
+                            className="font-semibold text-[#008751] hover:underline"
+                          >
+                            {selectedAssessmentId === a.id ? "Close" : "Inspect"}
+                          </button>
+                          {!a.deleted_at && (
+                            <button
+                              onClick={() => downloadAssessmentReport(a.id)}
+                              className="font-semibold text-[#0A2E1A] hover:underline"
+                            >
+                              Report
+                            </button>
+                          )}
+                          {a.deleted_at ? (
+                            <button
+                              onClick={() => handleRestoreAssessment(a)}
+                              className="font-semibold text-[#008751] hover:underline"
+                            >
+                              Restore
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => handleArchiveAssessment(a)}
+                              className="font-semibold text-[#E4002B] hover:underline"
+                            >
+                              Archive
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+            {assessments.filter((a) =>
+              [a.org_name, a.document_name, a.policy_type, a.grade].some((value) =>
+                String(value || "").toLowerCase().includes(assessmentSearch.toLowerCase())
+              )
+            ).length === 0 && (
+              <p className="p-6 text-center text-xs text-[#3B5E4A]">No matching assessments found.</p>
+            )}
+          </div>
+
+          {selectedAssessmentId !== null && (() => {
+  const selected = assessments.find((a) => a.id === selectedAssessmentId);
+  if (!selected) return null;
+
+  const domainScores =
+    selected.domain_scores && typeof selected.domain_scores === "object"
+      ? Object.entries(selected.domain_scores)
+      : [];
+
+  const gaps = Array.isArray(selected.gaps) ? selected.gaps : [];
+  const comparisons = Array.isArray(selected.clause_comparisons)
+    ? selected.clause_comparisons
+    : [];
+
+  const remediationGroups = [
+    {
+      key: "fix_now_0_7_days",
+      label: "Immediate actions",
+      period: "0–7 days",
+      items: selected.remediation?.fix_now_0_7_days,
+      accent: "border-red-200 bg-red-50",
+    },
+    {
+      key: "fix_soon_7_30_days",
+      label: "Short-term actions",
+      period: "7–30 days",
+      items: selected.remediation?.fix_soon_7_30_days,
+      accent: "border-amber-200 bg-amber-50",
+    },
+    {
+      key: "improve_30_90_days",
+      label: "Improvement actions",
+      period: "30–90 days",
+      items: selected.remediation?.improve_30_90_days,
+      accent: "border-blue-200 bg-blue-50",
+    },
+  ];
+
+  const displayValue = (value: unknown) => {
+    if (value === null || value === undefined || value === "") return "Not provided";
+    if (typeof value === "object") return JSON.stringify(value);
+    return String(value);
+  };
+
+  return (
+    <div className="mt-5 space-y-6 rounded-xl border border-[#D9EAE0] bg-white p-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="text-lg font-semibold text-[#0A2E1A]">Assessment Details</h3>
+          <p className="mt-1 text-xs text-[#3B5E4A]">
+            {selected.org_name} · {selected.document_name} · {selected.policy_type}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setSelectedAssessmentId(null)}
+          className="rounded-lg border border-[#D9EAE0] px-3 py-1.5 text-xs font-semibold text-[#24543A] hover:bg-[#F3F8F5]"
+        >
+          Close details
+        </button>
+      </div>
+
+      <section>
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <h4 className="font-semibold text-[#0A2E1A]">1. Domain Scores</h4>
+          <span className="text-xs text-[#607568]">{domainScores.length} domains</span>
+        </div>
+
+        {domainScores.length === 0 ? (
+          <p className="rounded-lg bg-[#F5F8F6] p-3 text-sm text-[#607568]">
+            No domain score data is available for this assessment.
+          </p>
+        ) : (
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {domainScores.map(([domain, score]) => {
+              const numericScore = Number(score);
+              const hasNumericScore = Number.isFinite(numericScore);
+              const safeWidth = hasNumericScore
+                ? Math.max(0, Math.min(100, numericScore))
+                : 0;
+
+              return (
+                <div key={domain} className="rounded-lg border border-[#E2ECE5] p-3">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span className="text-sm font-medium text-[#244B35]">{domain}</span>
+                    <span className="text-sm font-bold tabular-nums text-[#0A2E1A]">
+                      {hasNumericScore ? `${numericScore}%` : displayValue(score)}
+                    </span>
+                  </div>
+                  <div className="h-2 overflow-hidden rounded-full bg-[#E8F0EB]">
+                    <div
+                      className="h-full rounded-full bg-[#008751]"
+                      style={{ width: `${safeWidth}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      <section>
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <h4 className="font-semibold text-[#0A2E1A]">2. Identified Gaps</h4>
+          <span className="rounded-full bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-800">
+            {gaps.length} {gaps.length === 1 ? "gap" : "gaps"}
+          </span>
+        </div>
+
+        {gaps.length === 0 ? (
+          <p className="rounded-lg bg-[#F5F8F6] p-3 text-sm text-[#607568]">
+            No identified gaps were recorded.
+          </p>
+        ) : (
+          <div className="space-y-3">
+            {gaps.map((gap: any, index: number) => (
+              <article
+                key={index}
+                className="rounded-lg border border-[#E2ECE5] p-4"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <h5 className="font-semibold text-[#244B35]">
+                    {displayValue(gap.control || gap.title || `Gap ${index + 1}`)}
+                  </h5>
+                  <div className="flex flex-wrap gap-2">
+                    {gap.status && (
+                      <span className="rounded-full bg-amber-50 px-2 py-1 text-xs font-medium text-amber-800">
+                        {displayValue(gap.status)}
+                      </span>
+                    )}
+                    {gap.risk && (
+                      <span className="rounded-full bg-red-50 px-2 py-1 text-xs font-medium text-red-800">
+                        {displayValue(gap.risk)} risk
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {gap.ndpa_ref && (
+                  <p className="mt-2 text-xs font-medium text-[#607568]">
+                    NDPA reference: {displayValue(gap.ndpa_ref)}
+                  </p>
+                )}
+
+                {gap.policy_says && (
+                  <div className="mt-3">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-[#607568]">
+                      Current policy position
+                    </p>
+                    <p className="mt-1 whitespace-pre-wrap text-sm text-[#344B3C]">
+                      {displayValue(gap.policy_says)}
+                    </p>
+                  </div>
+                )}
+
+                {gap.recommended_fix && (
+                  <div className="mt-3 rounded-lg bg-[#F1F7F3] p-3">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-[#24543A]">
+                      Recommended fix
+                    </p>
+                    <p className="mt-1 whitespace-pre-wrap text-sm text-[#244B35]">
+                      {displayValue(gap.recommended_fix)}
+                    </p>
+                  </div>
+                )}
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section>
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <h4 className="font-semibold text-[#0A2E1A]">3. Clause Comparisons</h4>
+          <span className="text-xs text-[#607568]">
+            {comparisons.length} comparisons
+          </span>
+        </div>
+
+        {comparisons.length === 0 ? (
+          <p className="rounded-lg bg-[#F5F8F6] p-3 text-sm text-[#607568]">
+            No clause comparisons were recorded.
+          </p>
+        ) : (
+          <div className="space-y-3">
+            {comparisons.map((comparison: any, index: number) => (
+              <article
+                key={index}
+                className="rounded-lg border border-[#E2ECE5] p-4"
+              >
+                <p className="text-xs font-semibold uppercase tracking-wide text-[#607568]">
+                  NDPA requirement
+                </p>
+                <p className="mt-1 whitespace-pre-wrap text-sm text-[#244B35]">
+                  {displayValue(comparison.ndpa_requirement)}
+                </p>
+
+                <div className="mt-3 grid gap-3 md:grid-cols-2">
+                  <div className="rounded-lg bg-[#F5F8F6] p-3">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-[#607568]">
+                      Your policy
+                    </p>
+                    <p className="mt-1 whitespace-pre-wrap text-sm text-[#344B3C]">
+                      {displayValue(comparison.your_policy)}
+                    </p>
+                  </div>
+                  <div className="rounded-lg bg-[#F1F7F3] p-3">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-[#24543A]">
+                      Recommendation
+                    </p>
+                    <p className="mt-1 whitespace-pre-wrap text-sm text-[#244B35]">
+                      {displayValue(comparison.recommendation)}
+                    </p>
+                  </div>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section>
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <h4 className="font-semibold text-[#0A2E1A]">4. Remediation Plan</h4>
+          <span className="text-xs text-[#607568]">
+            Prioritised corrective actions
+          </span>
+        </div>
+
+        <div className="grid gap-3 lg:grid-cols-3">
+          {remediationGroups.map((group) => {
+            const items = Array.isArray(group.items) ? group.items : [];
+
+            return (
+              <div
+                key={group.key}
+                className={`rounded-lg border p-4 ${group.accent}`}
+              >
+                <div className="mb-3">
+                  <h5 className="font-semibold text-[#244B35]">{group.label}</h5>
+                  <p className="text-xs text-[#607568]">{group.period}</p>
+                </div>
+
+                {items.length === 0 ? (
+                  <p className="text-sm text-[#607568]">No actions in this period.</p>
+                ) : (
+                  <div className="space-y-3">
+                    {items.map((item: any, index: number) => (
+                      <div
+                        key={index}
+                        className="rounded-lg border border-white/70 bg-white/80 p-3"
+                      >
+                        <p className="text-sm font-medium text-[#244B35]">
+                          {displayValue(item.task || item.title || `Action ${index + 1}`)}
+                        </p>
+                        {item.owner && (
+                          <p className="mt-2 text-xs text-[#607568]">
+                            Owner: {displayValue(item.owner)}
+                          </p>
+                        )}
+                        {item.ndpa_ref && (
+                          <p className="mt-1 text-xs text-[#607568]">
+                            NDPA reference: {displayValue(item.ndpa_ref)}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </section>
+    </div>
+  );
+})()}
+        </div>
+      )}
+      {tab === "pages" && (
+        <section className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-[#0A2E1A]">Platform Pages</h2>
+              <p className="mt-1 text-xs text-[#607568]">
+                Inspect, edit, publish, unpublish, archive and restore platform pages. Page revisions are preserved.
+              </p>
+            </div>
+            <input
+              value={pageSearch}
+              onChange={(e) => setPageSearch(e.target.value)}
+              placeholder="Search title or slug..."
+              className="w-full max-w-xs rounded-lg border border-[#D9EAE0] bg-white px-3 py-2 text-xs"
+            />
+          </div>
+
+          {pricingEditorOpen && (
+            <form
+              onSubmit={handleSavePricingContent}
+              className="space-y-4 rounded-xl border border-[#D9EAE0] bg-white p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-[#0A2E1A]">Edit Pricing System Page</h3>
+                  <p className="mt-1 text-xs text-[#607568]">
+                    These fields control the public Pricing page introduction. Fee schedules are managed separately.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPricingEditorOpen(false)}
+                  className="rounded-md border border-[#D9EAE0] px-3 py-2 text-xs font-semibold"
+                >
+                  Close
+                </button>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-[#3B5E4A]">Eyebrow</label>
+                <input
+                  value={pricingContent.eyebrow}
+                  maxLength={120}
+                  onChange={(e) => setPricingContent({ ...pricingContent, eyebrow: e.target.value })}
+                  required
+                  className="w-full rounded-lg border border-[#D9EAE0] px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-[#3B5E4A]">Main heading</label>
+                <input
+                  value={pricingContent.heading}
+                  maxLength={180}
+                  onChange={(e) => setPricingContent({ ...pricingContent, heading: e.target.value })}
+                  required
+                  className="w-full rounded-lg border border-[#D9EAE0] px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-[#3B5E4A]">Introduction</label>
+                <textarea
+                  value={pricingContent.introduction}
+                  maxLength={1000}
+                  rows={4}
+                  onChange={(e) => setPricingContent({ ...pricingContent, introduction: e.target.value })}
+                  required
+                  className="w-full rounded-lg border border-[#D9EAE0] px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="submit"
+                  disabled={savingPricingContent}
+                  className="rounded-lg bg-[#008751] px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                >
+                  {savingPricingContent ? "Saving..." : "Save Pricing Content"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab("fees")}
+                  className="rounded-lg border border-[#D9EAE0] px-4 py-2 text-xs font-semibold text-[#0A2E1A]"
+                >
+                  Manage Fee Items & Tiers
+                </button>
+              </div>
+            </form>
+          )}
+          <div className="overflow-x-auto rounded-xl border border-[#D9EAE0] bg-white">
+            <table className="w-full min-w-[850px] text-left text-xs">
+              <thead className="border-b border-[#D9EAE0] bg-[#F7FAF8] text-[#3B5E4A]">
+                <tr>
+                  <th className="px-4 py-3">Page</th>
+                  <th className="px-4 py-3">Publication</th>
+                  <th className="px-4 py-3">Revisions</th>
+                  <th className="px-4 py-3">Last updated</th>
+                  <th className="px-4 py-3">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#D9EAE0]">
+                {pages
+                  .filter((page) => {
+                    const query = pageSearch.trim().toLowerCase();
+                    return !query ||
+                      String(page.title || "").toLowerCase().includes(query) ||
+                      String(page.slug || "").toLowerCase().includes(query);
+                  })
+                  .map((page) => {
+                    const archived = Boolean(page.deleted_at);
+                    return (
+                      <tr key={page.id} className={archived ? "bg-[#F7F8F7] text-[#718078]" : ""}>
+                        <td className="px-4 py-3">
+                          <p className="font-semibold text-[#0A2E1A]">{page.title}</p>
+                          <p className="mt-1 font-mono text-[11px]">{page.slug}</p>
+                          {archived && <p className="mt-1 font-semibold text-amber-700">Archived</p>}
+                        </td>
+                        <td className="px-4 py-3">
+                          {archived ? "Archived" : page.status === "published" ? "Published" : "Draft"}
+                        </td>
+                        <td className="px-4 py-3 tabular-nums">{page.version_count || 0}</td>
+                        <td className="px-4 py-3">{page.updated_at || "—"}</td>
+                        <td className="px-4 py-3">
+                          <div className="flex flex-wrap gap-2">
+                            {!archived && (
+                              <>
+                                {!page.is_system_page && (
+                                  <button
+                                    onClick={() => navigate(`/page-builder?slug=${encodeURIComponent(page.slug)}`)}
+                                    className="rounded-md border border-[#D9EAE0] px-2.5 py-1.5 font-semibold text-[#0A2E1A] hover:border-[#008751]"
+                                  >
+                                    Edit
+                                  </button>
+                                )}
+                                {page.is_system_page && (
+                                  <>
+                                    <button
+                                      onClick={handleOpenPricingEditor}
+                                      className="rounded-md border border-[#D9EAE0] px-2.5 py-1.5 font-semibold text-[#0A2E1A] hover:border-[#008751]"
+                                    >
+                                      Edit Content
+                                    </button>
+                                    <button
+                                      onClick={() => navigate("/page/pricing")}
+                                      className="rounded-md border border-[#D9EAE0] px-2.5 py-1.5 font-semibold text-[#0A2E1A] hover:border-[#008751]"
+                                    >
+                                      View Page
+                                    </button>
+                                    <button
+                                      onClick={() => setTab("fees")}
+                                      className="rounded-md border border-[#D9EAE0] px-2.5 py-1.5 font-semibold text-[#0A2E1A] hover:border-[#008751]"
+                                    >
+                                      Manage Fees
+                                    </button>
+                                  </>
+                                )}
+                                {!page.is_system_page && (
+                                  <button
+                                    onClick={() => handlePageStatus(page)}
+                                  className="rounded-md border border-[#D9EAE0] px-2.5 py-1.5 font-semibold text-[#0A2E1A] hover:border-[#008751]"
+                                >
+                                    {page.status === "published" ? "Unpublish" : "Publish"}
+                                  </button>
+                                )}
+                                {!page.is_system_page && (
+                                  <button
+                                    onClick={() => handleArchivePage(page)}
+                                  disabled={page.slug === "/"}
+                                  title={page.slug === "/" ? "The home page cannot be archived" : "Archive page"}
+                                  className="rounded-md border border-red-200 px-2.5 py-1.5 font-semibold text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-40"
+                                >
+                                    Archive
+                                  </button>
+                                )}
+                              </>
+                            )}
+                            {archived && (
+                              <button
+                                onClick={() => handleRestorePage(page)}
+                                className="rounded-md border border-[#D9EAE0] px-2.5 py-1.5 font-semibold text-[#0A2E1A] hover:border-[#008751]"
+                              >
+                                Restore
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                {pages.filter((page) => {
+                  const query = pageSearch.trim().toLowerCase();
+                  return !query ||
+                    String(page.title || "").toLowerCase().includes(query) ||
+                    String(page.slug || "").toLowerCase().includes(query);
+                }).length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="px-4 py-8 text-center text-[#607568]">
+                      No matching pages found.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
       )}
 
       {tab === "audit" && (

@@ -215,6 +215,23 @@ export function initDatabase() {
     db.exec("ALTER TABLE organisations ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1");
   }
 
+  // Milestone 7C: preserve assessments when Super Admin archives them.
+  const assessmentColumns = db.prepare("PRAGMA table_info(assessments)").all() as Array<{ name: string }>;
+  if (!assessmentColumns.some((column) => column.name === "deleted_at")) {
+    db.exec("ALTER TABLE assessments ADD COLUMN deleted_at TEXT");
+  }
+
+  // Milestone 7C: archive media while retaining assets used by revisions.
+  const mediaColumns = db.prepare("PRAGMA table_info(media)").all() as Array<{ name: string }>;
+  if (!mediaColumns.some((column) => column.name === "is_active")) {
+    db.exec("ALTER TABLE media ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1");
+  }
+
+  // Milestone 7C: archive pages without deleting their revision history.
+  const pageColumns = db.prepare("PRAGMA table_info(pages)").all() as Array<{ name: string }>;
+  if (!pageColumns.some((column) => column.name === "deleted_at")) {
+    db.exec("ALTER TABLE pages ADD COLUMN deleted_at TEXT");
+  }
   seedInitialData();
   migrateCleanup();
 }

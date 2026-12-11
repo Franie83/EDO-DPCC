@@ -24,9 +24,21 @@ interface FeeItem {
 
 export default function Pricing() {
   const [feeItems, setFeeItems] = useState<FeeItem[]>([]);
+  const [pageContent, setPageContent] = useState({
+    eyebrow: "MCDE Approved Fee Schedule",
+    heading: "Transparent Staff-Based Compliance Pricing",
+    introduction: "Fees automatically scale to your organisation's staff headcount. Enter your staff count below to preview your exact service fee before onboarding.",
+  });
 
   useEffect(() => {
     api.get("/api/pricing/fee-items").then((r) => setFeeItems(r.data.filter((x: FeeItem) => x.is_active)));
+    api.get("/api/system-pages/pricing").then((r) => {
+      setPageContent({
+        eyebrow: r.data.eyebrow || "MCDE Approved Fee Schedule",
+        heading: r.data.heading || "Transparent Staff-Based Compliance Pricing",
+        introduction: r.data.introduction || "Fees automatically scale to your organisation's staff headcount. Enter your staff count below to preview your exact service fee before onboarding.",
+      });
+    }).catch(() => {});
   }, []);
 
   return (
@@ -34,10 +46,10 @@ export default function Pricing() {
       <PublicHeader />
       <main className="mx-auto w-full max-w-6xl flex-1 px-6 py-12 space-y-10">
         <div>
-          <p className="text-xs font-semibold text-[#008751]">MCDE Approved Fee Schedule</p>
-          <h1 className="mt-2 font-display text-3xl font-bold text-[#0A2E1A]">Transparent Staff-Based Compliance Pricing</h1>
+          <p className="text-xs font-semibold text-[#008751]">{pageContent.eyebrow}</p>
+          <h1 className="mt-2 font-display text-3xl font-bold text-[#0A2E1A]">{pageContent.heading}</h1>
           <p className="mt-2 max-w-2xl text-sm text-[#3B5E4A]">
-            Fees automatically scale to your organisation&apos;s staff headcount. Enter your staff count below to preview your exact service fee before onboarding.
+            {pageContent.introduction}
           </p>
         </div>
 

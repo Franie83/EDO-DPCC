@@ -718,18 +718,105 @@ app.get("/api/policies/:id/export/:fmt", requireAuth, async (req: AuthedRequest,
 });
 
 // --- ASSESSMENTS (UPLOAD, CLAUSE-BY-CLAUSE AUDIT, ONE-CLICK FIX, REPORT PDF) ---
+function parseAdminAssessmentJson<T>(value: unknown, fallback: T): T {
+  if (typeof value !== "string" || !value.trim()) return fallback;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
+}
+// --- SUPER ADMIN: ASSESSMENT MANAGEMENT ---
+app.get("/api/admin/assessments", requireAdmin, (_req: AuthedRequest, res) => {
+  const rows = db.prepare(
+    `SELECT a.*, o.name AS org_name
+     FROM assessments a
+     JOIN organisations o ON a.org_id = o.id
+     ORDER BY a.created_at DESC`
+  ).all() as Array<Record<string, unknown>>;
+
+  res.json(rows.map((r) => ({
+    ...r,
+    domain_scores: parseAdminAssessmentJson(r.domain_scores_json, {} as Record<string, unknown>),
+    gaps: parseAdminAssessmentJson(r.gaps_json, [] as unknown[]),
+    clause_comparisons: parseAdminAssessmentJson(r.clause_comparisons_json, [] as unknown[]),
+    remediation: parseAdminAssessmentJson(r.remediation_json, {} as Record<string, unknown>),
+  })));
+});
+
+app.delete("/api/admin/assessments/:id", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid assessment ID." });
+    return;
+  }
+
+  const assessment = db.prepare(
+    "SELECT id, org_id, deleted_at FROM assessments WHERE id = ?"
+  ).get(id) as { id: number; org_id: number; deleted_at: string | null } | undefined;
+
+  if (!assessment) {
+    res.status(404).json({ error: "Assessment not found." });
+    return;
+  }
+  if (assessment.deleted_at) {
+    res.status(409).json({ error: "Assessment is already archived." });
+    return;
+  }
+
+  db.prepare(
+    "UPDATE assessments SET deleted_at = datetime('now') WHERE id = ? AND deleted_at IS NULL"
+  ).run(id);
+
+  logAudit(req.user!.id, "admin.archive_assessment", req, {
+    assessment_id: id,
+    org_id: assessment.org_id,
+  });
+
+  res.json({ archived: true });
+});
+
+app.post("/api/admin/assessments/:id/restore", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid assessment ID." });
+    return;
+  }
+
+  const assessment = db.prepare(
+    "SELECT id, org_id, deleted_at FROM assessments WHERE id = ?"
+  ).get(id) as { id: number; org_id: number; deleted_at: string | null } | undefined;
+
+  if (!assessment) {
+    res.status(404).json({ error: "Assessment not found." });
+    return;
+  }
+  if (!assessment.deleted_at) {
+    res.status(409).json({ error: "Assessment is not archived." });
+    return;
+  }
+
+  db.prepare("UPDATE assessments SET deleted_at = NULL WHERE id = ?").run(id);
+
+  logAudit(req.user!.id, "admin.restore_assessment", req, {
+    assessment_id: id,
+    org_id: assessment.org_id,
+  });
+
+  res.json({ restored: true });
+});
 app.get("/api/assessments", requireAuth, (req: AuthedRequest, res) => {
   const rows =
     req.user?.role === "super_admin"
-      ? db.prepare("SELECT a.*, o.name as org_name FROM assessments a JOIN organisations o ON a.org_id = o.id ORDER BY a.created_at DESC").all()
-      : db.prepare("SELECT a.*, o.name as org_name FROM assessments a JOIN organisations o ON a.org_id = o.id WHERE a.org_id = ? ORDER BY a.created_at DESC").all(req.user!.org_id);
+      ? db.prepare("SELECT a.*, o.name as org_name FROM assessments a JOIN organisations o ON a.org_id = o.id WHERE a.deleted_at IS NULL ORDER BY a.created_at DESC").all()
+      : db.prepare("SELECT a.*, o.name as org_name FROM assessments a JOIN organisations o ON a.org_id = o.id WHERE a.org_id = ? AND a.deleted_at IS NULL ORDER BY a.created_at DESC").all(req.user!.org_id);
   res.json(
     (rows as Array<Record<string, unknown>>).map((r) => ({
       ...r,
-      domain_scores: JSON.parse(String(r.domain_scores_json || "{}")),
-      gaps: JSON.parse(String(r.gaps_json || "[]")),
-      clause_comparisons: JSON.parse(String(r.clause_comparisons_json || "[]")),
-      remediation: JSON.parse(String(r.remediation_json || "{}")),
+      domain_scores: parseAdminAssessmentJson(r.domain_scores_json, {} as Record<string, unknown>),
+      gaps: parseAdminAssessmentJson(r.gaps_json, [] as unknown[]),
+      clause_comparisons: parseAdminAssessmentJson(r.clause_comparisons_json, [] as unknown[]),
+      remediation: parseAdminAssessmentJson(r.remediation_json, {} as Record<string, unknown>),
     }))
   );
 });
@@ -917,9 +1004,10 @@ app.post("/api/assessments/:id/apply-fix", requireAuth, async (req: AuthedReques
         domain_scores_json: string;
         clause_comparisons_json: string;
         remediation_json: string;
+        deleted_at?: string | null;
       }
     | undefined;
-  if (!assessment || (req.user?.role !== "super_admin" && assessment.org_id !== req.user?.org_id)) {
+  if (!assessment || assessment.deleted_at || (req.user?.role !== "super_admin" && assessment.org_id !== req.user?.org_id)) {
     res.status(404).json({ error: "Assessment not found." });
     return;
   }
@@ -948,7 +1036,7 @@ app.post("/api/assessments/:id/apply-fix", requireAuth, async (req: AuthedReques
     db.prepare("UPDATE assessments SET fixed_policy_id = ? WHERE id = ?").run(policyId, id);
     logAudit(req.user!.id, "assessment.apply_fix", req, { assessment_id: id, policy_id: policyId });
 
-    // ── MILESTONE 2: AUTO-REASSESS THE REMEDIATED POLICY ──
+    // -- MILESTONE 2: AUTO-REASSESS THE REMEDIATED POLICY --
     let reassessmentData: any = null;
     try {
       const { assessPolicyWithRag } = await import("./server/gemini.ts");
@@ -1066,7 +1154,7 @@ app.get("/api/assessments/:id/report", requireAuth, async (req: AuthedRequest, r
   const row = db
     .prepare("SELECT a.*, o.name as org_name FROM assessments a JOIN organisations o ON a.org_id = o.id WHERE a.id = ?")
     .get(id) as Record<string, unknown> | undefined;
-  if (!row || (req.user?.role !== "super_admin" && Number(row.org_id) !== req.user?.org_id)) {
+  if (!row || row.deleted_at || (req.user?.role !== "super_admin" && Number(row.org_id) !== req.user?.org_id)) {
     res.status(404).json({ error: "Assessment not found." });
     return;
   }
@@ -1087,6 +1175,70 @@ app.get("/api/assessments/:id/report", requireAuth, async (req: AuthedRequest, r
 });
 
 // --- PRICING & STAFF-BASED AUTO CALCULATOR ---
+const defaultPricingPageContent = {
+  eyebrow: "MCDE Approved Fee Schedule",
+  heading: "Transparent Staff-Based Compliance Pricing",
+  introduction: "Fees automatically scale to your organisation's staff headcount. Enter your staff count below to preview your exact service fee before onboarding.",
+};
+
+function getPricingPageContent() {
+  const row = db.prepare(
+    "SELECT value FROM app_settings WHERE key = ?"
+  ).get("system_page_pricing_content") as { value: string } | undefined;
+
+  if (!row) return defaultPricingPageContent;
+
+  try {
+    const parsed = JSON.parse(row.value);
+    return {
+      eyebrow: String(parsed.eyebrow || defaultPricingPageContent.eyebrow),
+      heading: String(parsed.heading || defaultPricingPageContent.heading),
+      introduction: String(parsed.introduction || defaultPricingPageContent.introduction),
+    };
+  } catch {
+    return defaultPricingPageContent;
+  }
+}
+
+// Public read-only content. Fee data remains on the existing fee-items API.
+app.get("/api/system-pages/pricing", (_req, res) => {
+  res.json(getPricingPageContent());
+});
+
+// Super Admin read access to the Pricing system page.
+app.get("/api/admin/system-pages/pricing", requireAdmin, (_req, res) => {
+  res.json(getPricingPageContent());
+});
+
+// Super Admin content editing. Fee schedules and calculator settings are separate.
+app.put("/api/admin/system-pages/pricing", requireAdmin, (req: AuthedRequest, res) => {
+  const eyebrow = String(req.body?.eyebrow ?? "").trim();
+  const heading = String(req.body?.heading ?? "").trim();
+  const introduction = String(req.body?.introduction ?? "").trim();
+
+  if (!eyebrow || !heading || !introduction) {
+    res.status(400).json({ error: "All Pricing page content fields are required." });
+    return;
+  }
+
+  if (eyebrow.length > 120 || heading.length > 180 || introduction.length > 1000) {
+    res.status(400).json({ error: "Pricing page content exceeds the permitted character limits." });
+    return;
+  }
+
+  const content = { eyebrow, heading, introduction };
+
+  db.prepare(
+    "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)"
+  ).run("system_page_pricing_content", JSON.stringify(content));
+
+  logAudit(req.user!.id, "admin.update_system_pricing_page", req, {
+    page: "pricing",
+    fields: ["eyebrow", "heading", "introduction"],
+  });
+
+  res.json({ updated: true, content });
+});
 app.get("/api/pricing/fee-items", (_req, res) => {
   const items = db.prepare("SELECT * FROM fee_items ORDER BY id ASC").all() as Array<Record<string, unknown>>;
   const tiersStmt = db.prepare("SELECT * FROM fee_tiers WHERE fee_item_id = ? ORDER BY min_staff ASC");
@@ -1440,14 +1592,14 @@ app.get("/api/pages/stats", (_req, res) => {
 });
 
 app.get("/api/pages", (_req, res) => {
-  const rows = db.prepare("SELECT id, slug, title, seo_title, meta_description, og_image_url, status, scheduled_at, show_in_menu, menu_order, updated_at FROM pages ORDER BY menu_order ASC, id ASC").all();
+  const rows = db.prepare("SELECT id, slug, title, seo_title, meta_description, og_image_url, status, scheduled_at, show_in_menu, menu_order, updated_at FROM pages WHERE deleted_at IS NULL ORDER BY menu_order ASC, id ASC").all();
   res.json(rows);
 });
 
 app.get("/api/pages/by-slug", (req, res) => {
   const rawSlug = String(req.query.slug || "/");
   const slug = rawSlug === "/" ? "/" : "/" + rawSlug.replace(/^\/+/, "");
-  const page = db.prepare("SELECT * FROM pages WHERE slug = ?").get(slug) as Record<string, unknown> | undefined;
+  const page = db.prepare("SELECT * FROM pages WHERE slug = ? AND deleted_at IS NULL").get(slug) as Record<string, unknown> | undefined;
   if (!page) {
     res.status(404).json({ error: "Page not found." });
     return;
@@ -1547,9 +1699,128 @@ app.post("/api/pages/:id/rollback", requireAdmin, (req: AuthedRequest, res) => {
   res.json({ rolled_back_to: ver.version_number, blocks: JSON.parse(ver.blocks_json) });
 });
 
+//
+// Milestone 7C: Super Admin page management.
+// Page revisions are retained when a page is archived.
+//
+
+app.get("/api/admin/pages", requireAdmin, (_req, res) => {
+  const rows = db.prepare(`
+    SELECT
+      p.id, p.slug, p.title, p.status, p.seo_title, p.meta_description,
+      p.og_image_url, p.show_in_menu, p.menu_order, p.updated_at, p.deleted_at,
+      (SELECT COUNT(*) FROM page_versions pv WHERE pv.page_id = p.id) AS version_count,
+      (SELECT MAX(pv.created_at) FROM page_versions pv WHERE pv.page_id = p.id) AS latest_revision_at
+    FROM pages p
+    ORDER BY CASE WHEN p.deleted_at IS NULL THEN 0 ELSE 1 END,
+             p.menu_order ASC, p.id ASC
+  `).all();
+
+  res.json(rows);
+});
+
+app.post("/api/admin/pages/:id/archive", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid page ID." });
+    return;
+  }
+
+  const page = db.prepare("SELECT id, slug, title, deleted_at FROM pages WHERE id = ?").get(id) as
+    | { id: number; slug: string; title: string; deleted_at: string | null }
+    | undefined;
+
+  if (!page) {
+    res.status(404).json({ error: "Page not found." });
+    return;
+  }
+  if (page.slug === "/") {
+    res.status(409).json({ error: "The home page cannot be archived." });
+    return;
+  }
+  if (page.deleted_at) {
+    res.status(409).json({ error: "This page is already archived." });
+    return;
+  }
+
+  db.prepare("UPDATE pages SET deleted_at = datetime('now'), updated_at = datetime('now') WHERE id = ?").run(id);
+  logAudit(req.user!.id, "admin.archive_page", req, { page_id: id, slug: page.slug, title: page.title });
+  res.json({ archived: true });
+});
+
+app.post("/api/admin/pages/:id/restore", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid page ID." });
+    return;
+  }
+
+  const page = db.prepare("SELECT id, slug, title, deleted_at FROM pages WHERE id = ?").get(id) as
+    | { id: number; slug: string; title: string; deleted_at: string | null }
+    | undefined;
+
+  if (!page) {
+    res.status(404).json({ error: "Page not found." });
+    return;
+  }
+  if (!page.deleted_at) {
+    res.status(409).json({ error: "This page is not archived." });
+    return;
+  }
+
+  db.prepare("UPDATE pages SET deleted_at = NULL, updated_at = datetime('now') WHERE id = ?").run(id);
+  logAudit(req.user!.id, "admin.restore_page", req, { page_id: id, slug: page.slug, title: page.title });
+  res.json({ restored: true });
+});
+
+app.patch("/api/admin/pages/:id/status", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const status = String(req.body?.status || "");
+
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid page ID." });
+    return;
+  }
+  if (status !== "draft" && status !== "published") {
+    res.status(400).json({ error: "Status must be draft or published." });
+    return;
+  }
+
+  const page = db.prepare("SELECT id, slug, title, status, deleted_at FROM pages WHERE id = ?").get(id) as
+    | { id: number; slug: string; title: string; status: string; deleted_at: string | null }
+    | undefined;
+
+  if (!page) {
+    res.status(404).json({ error: "Page not found." });
+    return;
+  }
+  if (page.deleted_at) {
+    res.status(409).json({ error: "Restore this page before changing its publication status." });
+    return;
+  }
+
+  if (status === "published") {
+    db.prepare(`
+      UPDATE pages
+      SET status = 'published',
+          published_blocks_json = blocks_json,
+          updated_at = datetime('now')
+      WHERE id = ?
+    `).run(id);
+  } else {
+    db.prepare("UPDATE pages SET status = 'draft', updated_at = datetime('now') WHERE id = ?").run(id);
+  }
+
+  logAudit(req.user!.id, status === "published" ? "admin.publish_page" : "admin.unpublish_page", req, {
+    page_id: id,
+    slug: page.slug,
+    title: page.title,
+  });
+  res.json({ updated: true, status });
+});
 // --- MEDIA LIBRARY ---
 app.get("/api/media", requireAdmin, (_req, res) => {
-  const rows = db.prepare("SELECT id, filename, secure_url, public_id, mime_type, size_bytes, created_at FROM media ORDER BY created_at DESC").all() as Array<{
+  const rows = db.prepare("SELECT id, filename, secure_url, public_id, mime_type, size_bytes, created_at FROM media WHERE is_active = 1 ORDER BY created_at DESC").all() as Array<{
     id: number;
     filename: string;
     secure_url: string;
@@ -1617,6 +1888,166 @@ app.post("/api/media", requireAdmin, uploadImages.single("file"), (req: AuthedRe
   });
 });
 
+
+// Super Admin media deletion. Referenced assets are protected.
+app.delete("/api/media/:id", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid media ID." });
+    return;
+  }
+
+  const media = db.prepare("SELECT id, filename, is_active FROM media WHERE id = ?").get(id) as
+    | { id: number; filename: string; is_active: number }
+    | undefined;
+
+  if (!media || media.is_active !== 1) {
+    res.status(404).json({ error: "Active media item not found." });
+    return;
+  }
+
+  const mediaUrl = `/api/media/file/${id}`;
+  const references: Array<{
+    page_id: number;
+    page_title: string;
+    slug: string;
+    area: string;
+    version_number?: number;
+  }> = [];
+
+  const containsMediaUrl = (value: unknown): boolean => {
+    if (value === mediaUrl) return true;
+    if (Array.isArray(value)) return value.some(containsMediaUrl);
+    if (value && typeof value === "object") {
+      return Object.values(value as Record<string, unknown>).some(containsMediaUrl);
+    }
+    return false;
+  };
+
+  const jsonContainsMediaUrl = (raw: string | null | undefined): boolean => {
+    if (!raw) return false;
+    try {
+      return containsMediaUrl(JSON.parse(raw));
+    } catch {
+      return false;
+    }
+  };
+
+  const pages = db.prepare(
+    `SELECT id, title, slug, blocks_json, published_blocks_json, og_image_url
+     FROM pages`
+  ).all() as Array<{
+    id: number;
+    title: string;
+    slug: string;
+    blocks_json: string;
+    published_blocks_json: string;
+    og_image_url: string | null;
+  }>;
+
+  for (const page of pages) {
+    if (jsonContainsMediaUrl(page.blocks_json)) {
+      references.push({
+        page_id: page.id,
+        page_title: page.title,
+        slug: page.slug,
+        area: "Draft page content",
+      });
+    }
+
+    if (jsonContainsMediaUrl(page.published_blocks_json)) {
+      references.push({
+        page_id: page.id,
+        page_title: page.title,
+        slug: page.slug,
+        area: "Published page content",
+      });
+    }
+
+    if (page.og_image_url === mediaUrl) {
+      references.push({
+        page_id: page.id,
+        page_title: page.title,
+        slug: page.slug,
+        area: "Social sharing image",
+      });
+    }
+  }
+
+  const revisions = db.prepare(
+    `SELECT pv.version_number, pv.blocks_json, p.id AS page_id,
+            p.title AS page_title, p.slug
+     FROM page_versions pv
+     JOIN pages p ON p.id = pv.page_id`
+  ).all() as Array<{
+    version_number: number;
+    blocks_json: string;
+    page_id: number;
+    page_title: string;
+    slug: string;
+  }>;
+
+  for (const revision of revisions) {
+    if (jsonContainsMediaUrl(revision.blocks_json)) {
+      references.push({
+        page_id: revision.page_id,
+        page_title: revision.page_title,
+        slug: revision.slug,
+        area: "Saved page revision",
+        version_number: revision.version_number,
+      });
+    }
+  }
+
+    // Current content remains protected. Revision-only references are archived.
+  const activeReferences = references.filter(
+    (reference) => reference.area !== "Saved page revision"
+  );
+
+  const revisionReferences = references.filter(
+    (reference) => reference.area === "Saved page revision"
+  );
+
+  if (activeReferences.length > 0) {
+    res.status(409).json({
+      error: "This image is still used by current page content. Remove those references before removing it from the library.",
+      references: activeReferences,
+    });
+    return;
+  }
+
+  if (revisionReferences.length > 0) {
+    db.prepare("UPDATE media SET is_active = 0 WHERE id = ?").run(id);
+
+    logAudit(req.user!.id, "admin.archive_media", req, {
+      media_id: id,
+      filename: media.filename,
+      retained_for_revisions: revisionReferences.length,
+      revision_references: revisionReferences.map((reference) => ({
+        page_id: reference.page_id,
+        version_number: reference.version_number,
+      })),
+    });
+
+    res.json({
+      deleted: false,
+      archived: true,
+      retained_for_revisions: revisionReferences.length,
+      message: "Image removed from the active Media Library. The file is retained for saved page revisions.",
+    });
+
+    return;
+  }
+
+  db.prepare("DELETE FROM media WHERE id = ?").run(id);
+
+  logAudit(req.user!.id, "admin.delete_media", req, {
+    media_id: id,
+    filename: media.filename,
+  });
+
+  res.json({ deleted: true, id });
+});
 // --- ADMIN MODULE ---
 app.get("/api/admin/dashboard", requireAdmin, (_req, res) => {
   const totalOrgs = (db.prepare("SELECT COUNT(*) as c FROM organisations").get() as { c: number }).c;
@@ -1997,8 +2428,8 @@ app.post("/api/admin/source-docs", requireAdmin, uploadDocs.single("file"), asyn
     const docId = Number(ins.lastInsertRowid);
 
         // Enhanced chunker â€” mirrors Flask's app/services/rag.py logic
-    // Handles: PART I/IV, Section 24, Article 5, Chapter 2, numbered headings, Â§
-    const headingRegex = /^[ \t]*(?:(?:PART|Part)\s+(?:[IVXLCDM]+|\d+)|(?:SECTION|Section|Â§)\s+\d+[A-Za-z]?|(?:ARTICLE|Article)\s+(?:\d+|[IVXLCDM]+)|(?:CHAPTER|Chapter)\s+\d+|\d{1,3}\.\s+[A-Z][a-z])/m;
+    // Handles: PART I/IV, Section 24, Article 5, Chapter 2, numbered headings, §
+    const headingRegex = /^[ \t]*(?:(?:PART|Part)\s+(?:[IVXLCDM]+|\d+)|(?:SECTION|Section|§)\s+\d+[A-Za-z]?|(?:ARTICLE|Article)\s+(?:\d+|[IVXLCDM]+)|(?:CHAPTER|Chapter)\s+\d+|\d{1,3}\.\s+[A-Z][a-z])/m;
     
     let segments: string[] = [];
     const headingMatches: { index: number, ref: string }[] = [];
@@ -2037,7 +2468,7 @@ app.post("/api/admin/source-docs", requireAdmin, uploadDocs.single("file"), asyn
     const insertChunk = db.prepare("INSERT INTO document_chunks (source_document_id, section_ref, content) VALUES (?, ?, ?)");
     let count = 0;
     for (const seg of segments.slice(0, 200)) {
-      const m = seg.match(/^[ \t]*((?:(?:PART|Part)\s+(?:[IVXLCDM]+|\d+)|(?:SECTION|Section|Â§)\s+\d+[A-Za-z]?|(?:ARTICLE|Article)\s+(?:\d+|[IVXLCDM]+)|(?:CHAPTER|Chapter)\s+\d+|\d{1,3}\.\s+[A-Z][a-z])[^\n]*)/m);
+      const m = seg.match(/^[ \t]*((?:(?:PART|Part)\s+(?:[IVXLCDM]+|\d+)|(?:SECTION|Section|§)\s+\d+[A-Za-z]?|(?:ARTICLE|Article)\s+(?:\d+|[IVXLCDM]+)|(?:CHAPTER|Chapter)\s+\d+|\d{1,3}\.\s+[A-Z][a-z])[^\n]*)/m);
       const ref = m ? m[1].slice(0, 100) : `${title} Clause ${count + 1}`;
       insertChunk.run(docId, ref, seg.trim().slice(0, 1500));
       count++;
@@ -2053,11 +2484,72 @@ app.post("/api/admin/source-docs", requireAdmin, uploadDocs.single("file"), asyn
   }
 });
 
+app.patch("/api/admin/source-docs/:id/status", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const isActive = req.body?.is_active;
+
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid source document ID." });
+    return;
+  }
+
+  if (typeof isActive !== "boolean") {
+    res.status(400).json({ error: "is_active must be a boolean." });
+    return;
+  }
+
+  const doc = db.prepare(
+    "SELECT id, title FROM source_documents WHERE id = ?"
+  ).get(id) as { id: number; title: string } | undefined;
+
+  if (!doc) {
+    res.status(404).json({ error: "Source document not found." });
+    return;
+  }
+
+  db.prepare(
+    "UPDATE source_documents SET is_active = ? WHERE id = ?"
+  ).run(isActive ? 1 : 0, id);
+
+  logAudit(
+    req.user!.id,
+    isActive ? "admin.activate_source_doc" : "admin.deactivate_source_doc",
+    req,
+    { doc_id: id, title: doc.title }
+  );
+
+  res.json({ updated: true, is_active: isActive });
+});
+
 app.delete("/api/admin/source-docs/:id", requireAdmin, (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
+
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid source document ID." });
+    return;
+  }
+
+  const doc = db.prepare(
+    `SELECT sd.id, sd.title,
+       (SELECT COUNT(*) FROM document_chunks dc WHERE dc.source_document_id = sd.id) AS chunk_count
+     FROM source_documents sd
+     WHERE sd.id = ?`
+  ).get(id) as { id: number; title: string; chunk_count: number } | undefined;
+
+  if (!doc) {
+    res.status(404).json({ error: "Source document not found." });
+    return;
+  }
+
   db.prepare("DELETE FROM source_documents WHERE id = ?").run(id);
-  logAudit(req.user!.id, "admin.delete_source_doc", req, { doc_id: id });
-  res.json({ deleted: true });
+
+  logAudit(req.user!.id, "admin.delete_source_doc", req, {
+    doc_id: id,
+    title: doc.title,
+    deleted_chunks: doc.chunk_count
+  });
+
+  res.json({ deleted: true, deleted_chunks: doc.chunk_count });
 });
 
 app.get("/api/admin/audit-logs", requireAdmin, (_req, res) => {

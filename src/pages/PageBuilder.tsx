@@ -191,6 +191,7 @@ export default function PageBuilder() {
   const [stats, setStats] = useState<LiveStats>({ total_orgs: 2, total_policies: 1, avg_score: 76 });
   const [notice, setNotice] = useState<string | null>(null);
   const [galleryUploading, setGalleryUploading] = useState(false);
+  const [mediaDeletingId, setMediaDeletingId] = useState<number | null>(null);
 
   const loadPagesList = async () => {
     const res = await api.get("/api/pages");
@@ -203,6 +204,56 @@ export default function PageBuilder() {
       setMediaItems(res.data);
     } catch {
       // Ignore if unavailable
+    }
+  };
+
+  const handleDeleteMedia = async (asset: MediaAsset) => {
+    const confirmed = window.confirm(
+      `Remove "${asset.filename}" from the active Media Library? If saved revisions still use it, the image file will be retained for those revisions. Images used by current page content cannot be removed.`
+    );
+    if (!confirmed) return;
+
+    setMediaDeletingId(asset.id);
+    setNotice(null);
+
+    try {
+      const response = await api.delete(`/api/media/${asset.id}`);
+
+      if (response.data?.archived) {
+        setNotice(
+          `Image "${asset.filename}" was removed from the active Media Library. It remains available to saved page revisions.`
+        );
+      } else {
+        setNotice(`Media image "${asset.filename}" was permanently deleted.`);
+      }
+      await loadMediaList();
+    } catch (err: unknown) {
+      const data = (err as {
+        response?: {
+          data?: {
+            error?: string;
+            references?: Array<{
+              page_title: string;
+              slug: string;
+              area: string;
+              version_number?: number;
+            }>;
+          };
+        };
+      })?.response?.data;
+
+      if (data?.references?.length) {
+        const details = data.references.map((ref) =>
+          `${ref.page_title} (${ref.slug}) — ${ref.area}${
+            ref.version_number ? `, v${ref.version_number}` : ""
+          }`
+        );
+        setNotice(`${data.error || "Image deletion blocked."} References: ${details.join("; ")}`);
+      } else {
+        setNotice(data?.error || "Could not delete this media image.");
+      }
+    } finally {
+      setMediaDeletingId(null);
     }
   };
 
@@ -231,7 +282,8 @@ export default function PageBuilder() {
   useEffect(() => {
     loadPagesList();
     loadMediaList();
-    loadPage("/");
+    const requestedSlug = new URLSearchParams(window.location.search).get("slug") || "/";
+    loadPage(requestedSlug);
     api.get("/api/pages/stats").then((r) => setStats(r.data)).catch(() => {});
   }, []);
 
@@ -637,6 +689,58 @@ export default function PageBuilder() {
           )}
         </aside>
       </div>
+      <section className="mt-5 rounded-xl border border-[#D9EAE0] bg-white p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-sm font-semibold text-[#0A2E1A]">Media Library</h2>
+            <p className="mt-1 text-xs text-[#3B5E4A]">
+              Uploaded images available for page content and social sharing.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadMediaList()}
+            className="rounded-lg border border-[#D9EAE0] px-3 py-2 text-xs font-semibold text-[#008751] hover:bg-[#F8FFF9]"
+          >
+            Refresh Library
+          </button>
+        </div>
+
+        {mediaItems.length === 0 ? (
+          <p className="mt-4 rounded-lg bg-[#F8FFF9] p-4 text-xs text-[#3B5E4A]">
+            No uploaded media images are currently available.
+          </p>
+        ) : (
+          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            {mediaItems.map((asset) => (
+              <div key={asset.id} className="overflow-hidden rounded-lg border border-[#D9EAE0]">
+                <div className="aspect-video bg-[#F8FFF9]">
+                  <img
+                    src={asset.secure_url}
+                    alt={asset.filename}
+                    className="h-full w-full object-cover"
+                  />
+                </div>
+                <div className="space-y-2 p-3">
+                  <p className="break-all text-xs font-semibold text-[#0A2E1A]">{asset.filename}</p>
+                  <p className="text-[10px] text-[#3B5E4A]">
+                    {asset.mime_type} · {(asset.size_bytes / 1024).toFixed(1)} KB
+                  </p>
+                  <button
+                    type="button"
+                    disabled={mediaDeletingId === asset.id}
+                    onClick={() => void handleDeleteMedia(asset)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4002B]/30 px-3 py-1.5 text-[11px] font-semibold text-[#C00024] hover:bg-[#FFF5F6] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {mediaDeletingId === asset.id ? "Deleting..." : "Delete Image"}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
     </WorkspaceLayout>
   );
 }
