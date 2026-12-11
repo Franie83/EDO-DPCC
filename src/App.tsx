@@ -44,6 +44,7 @@ export default function App() {
 
         <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
         <Route path="/organisation" element={<ProtectedRoute><OrganisationProfile /></ProtectedRoute>} />
+        <Route path="/admin/organisations/:id/profile" element={<ProtectedRoute adminOnly><OrganisationProfile /></ProtectedRoute>} />
         <Route path="/policies" element={<ProtectedRoute><GeneratePolicy /></ProtectedRoute>} />
         <Route path="/assessments" element={<ProtectedRoute><AssessPolicy /></ProtectedRoute>} />
         <Route path="/billing" element={<ProtectedRoute><Billing /></ProtectedRoute>} />

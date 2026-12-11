@@ -1,4 +1,4 @@
-﻿import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import bcrypt from "bcryptjs";
@@ -207,6 +207,13 @@ export function initDatabase() {
       created_at TEXT NOT NULL
     );
   `);
+
+  // Milestone 7B: organisation activation state.
+  // Existing organisations remain active when this migration first runs.
+  const organisationColumns = db.prepare("PRAGMA table_info(organisations)").all() as Array<{ name: string }>;
+  if (!organisationColumns.some((column) => column.name === "is_active")) {
+    db.exec("ALTER TABLE organisations ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1");
+  }
 
   seedInitialData();
   migrateCleanup();

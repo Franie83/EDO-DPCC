@@ -224,6 +224,19 @@ app.post("/api/auth/login", rateLimit(10), (req, res) => {
     return;
   }
 
+  if (!user.is_active) {
+    logAudit(user.id, "auth.login_blocked_inactive_user", req);
+    res.status(403).json({ error: "This account has been deactivated. Contact the Super Admin." });
+    return;
+  }
+
+  if (user.role === "org_user" && (!user.org_id ||
+      !(db.prepare("SELECT is_active FROM organisations WHERE id = ?").get(user.org_id) as { is_active: number } | undefined)?.is_active)) {
+    logAudit(user.id, "auth.login_blocked_inactive_org", req, { org_id: user.org_id });
+    res.status(403).json({ error: "This organisation account is inactive. Contact the Super Admin." });
+    return;
+  }
+
   db.prepare("UPDATE users SET failed_login_attempts = 0, locked_until = NULL, last_login = datetime('now') WHERE id = ?").run(user.id);
   logAudit(user.id, "auth.login_success", req);
 
@@ -251,10 +264,18 @@ app.post("/api/auth/refresh", (req, res) => {
   try {
     const decoded = verifyToken(token);
     if (decoded.type !== "refresh") throw new Error("Invalid type");
-    const user = db.prepare("SELECT id, email, role, org_id, is_active FROM users WHERE id = ?").get(decoded.sub) as
-      | { id: number; email: string; role: string; org_id: number | null; is_active: number }
+    const user = db.prepare(
+      `SELECT u.id, u.email, u.role, u.org_id, u.is_active,
+              o.is_active AS org_is_active
+       FROM users u
+       LEFT JOIN organisations o ON o.id = u.org_id
+       WHERE u.id = ?`
+    ).get(decoded.sub) as
+      | { id: number; email: string; role: string; org_id: number | null; is_active: number; org_is_active: number | null }
       | undefined;
-    if (!user || !user.is_active) throw new Error("User inactive");
+    if (!user || !user.is_active || (user.role === "org_user" && (!user.org_id || !user.org_is_active))) {
+      throw new Error("User or organisation inactive");
+    }
     const accessToken = signAccessToken({ sub: user.id, role: user.role, org_id: user.org_id });
     const nextRefresh = signRefreshToken({ sub: user.id, role: user.role, org_id: user.org_id });
     res.cookie("edo_refresh", nextRefresh, {
@@ -302,6 +323,131 @@ app.get("/api/org/me", requireAuth, (req: AuthedRequest, res) => {
   });
 });
 
+
+// --- SUPER ADMIN ORGANISATION PROFILE EDITOR ---
+app.get("/api/admin/orgs/:id/profile", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid organisation ID." });
+    return;
+  }
+
+  const org = db.prepare("SELECT * FROM organisations WHERE id = ?").get(id) as Record<string, any> | undefined;
+
+  if (!org) {
+    res.status(404).json({ error: "Organisation not found." });
+    return;
+  }
+
+  const primaryFeeId = getPrimaryActiveFeeItemId();
+  const currentFee = primaryFeeId
+    ? calculateFee(
+        Number(org.number_of_staff),
+        primaryFeeId,
+        org.fee_override_amount,
+        org.fee_override_reason
+      )
+    : null;
+
+  res.json({
+    org: {
+      ...org,
+      profile: JSON.parse(String(org.profile_json || "{}")),
+    },
+    current_fee: currentFee,
+    has_paid_access: orgHasPaidAccess(id),
+  });
+});
+
+app.put("/api/admin/orgs/:id/profile", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid organisation ID." });
+    return;
+  }
+
+  const existing = db.prepare("SELECT * FROM organisations WHERE id = ?").get(id) as Record<string, any> | undefined;
+
+  if (!existing) {
+    res.status(404).json({ error: "Organisation not found." });
+    return;
+  }
+
+  const name = String(req.body?.name ?? existing.name).trim();
+  const rcNumber = String(req.body?.rc_number ?? existing.rc_number ?? "").trim();
+  const sector = String(req.body?.sector ?? existing.sector ?? "").trim();
+  const website = String(req.body?.website ?? existing.website ?? "").trim();
+  const staff = Number(req.body?.number_of_staff ?? existing.number_of_staff);
+  const subjects = Number(req.body?.number_of_data_subjects ?? existing.number_of_data_subjects);
+  const profileObj = req.body?.profile && typeof req.body.profile === "object" && !Array.isArray(req.body.profile)
+    ? req.body.profile
+    : {};
+
+  if (
+    !name ||
+    name.length > 200 ||
+    rcNumber.length > 100 ||
+    sector.length > 150 ||
+    website.length > 500 ||
+    !Number.isSafeInteger(staff) ||
+    staff < 1 ||
+    !Number.isSafeInteger(subjects) ||
+    subjects < 0
+  ) {
+    res.status(400).json({ error: "Please provide valid organisation details." });
+    return;
+  }
+
+  const prevStaff = Number(existing.number_of_staff);
+  const dpoEncrypted = encryptSensitive(String(profileObj.dpo_email || ""));
+
+  db.prepare(
+    `UPDATE organisations
+     SET name = ?, rc_number = ?, sector = ?, website = ?,
+         profile_json = ?, number_of_staff = ?, number_of_data_subjects = ?,
+         dpo_contact_encrypted = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(
+    name,
+    rcNumber,
+    sector,
+    website,
+    JSON.stringify(profileObj),
+    staff,
+    subjects,
+    dpoEncrypted,
+    id
+  );
+
+  const primaryFeeId = getPrimaryActiveFeeItemId();
+  const prevFee = primaryFeeId
+    ? calculateFee(prevStaff, primaryFeeId, existing.fee_override_amount, existing.fee_override_reason)
+    : null;
+  const newFee = primaryFeeId
+    ? calculateFee(staff, primaryFeeId, existing.fee_override_amount, existing.fee_override_reason)
+    : null;
+
+  const staffFeeChanged = Boolean(prevFee && newFee && prevFee.amount !== newFee.amount);
+
+  logAudit(req.user!.id, "admin.update_organisation_profile", req, {
+    org_id: id,
+    previous_name: existing.name,
+    new_name: name,
+    previous_staff: prevStaff,
+    new_staff: staff,
+  });
+
+  res.json({
+    updated: true,
+    org_id: id,
+    current_fee: newFee,
+    staff_changed_message: staffFeeChanged
+      ? `Staff count changed from ${prevStaff} to ${staff}. The organisation's fee tier has been recalculated.`
+      : null,
+  });
+});
 app.put("/api/org/me", requireAuth, (req: AuthedRequest, res) => {
   const orgId = req.user?.org_id;
   if (!orgId) {
@@ -1578,6 +1724,225 @@ app.post("/api/admin/orgs/:id/reset-payment-access", requireAdmin, (req: AuthedR
   res.json({ updated: true, org_id: orgId, has_paid_access: false });
 });
 
+app.put("/api/admin/orgs/:id", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid organisation ID." });
+    return;
+  }
+
+  const existing = db.prepare("SELECT * FROM organisations WHERE id = ?").get(id) as Record<string, any> | undefined;
+  if (!existing) {
+    res.status(404).json({ error: "Organisation not found." });
+    return;
+  }
+
+  const name = String(req.body?.name ?? existing.name).trim();
+  const rcNumber = String(req.body?.rc_number ?? existing.rc_number ?? "").trim();
+  const sector = String(req.body?.sector ?? existing.sector ?? "").trim();
+  const website = String(req.body?.website ?? existing.website ?? "").trim();
+  const staff = Number(req.body?.number_of_staff ?? existing.number_of_staff);
+  const subjects = Number(req.body?.number_of_data_subjects ?? existing.number_of_data_subjects);
+
+  if (!name || name.length > 200 || !Number.isSafeInteger(staff) || staff < 1 ||
+      !Number.isSafeInteger(subjects) || subjects < 0 ||
+      rcNumber.length > 100 || sector.length > 150 || website.length > 500) {
+    res.status(400).json({ error: "Please provide valid organisation details." });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE organisations
+     SET name = ?, rc_number = ?, sector = ?, website = ?,
+         number_of_staff = ?, number_of_data_subjects = ?,
+         updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(name, rcNumber, sector, website, staff, subjects, id);
+
+  logAudit(req.user!.id, "admin.update_organisation", req, {
+    org_id: id,
+    previous_name: existing.name,
+    new_name: name,
+  });
+
+  res.json({ updated: true, id, name, rc_number: rcNumber, sector, website,
+    number_of_staff: staff, number_of_data_subjects: subjects });
+});
+
+app.put("/api/admin/orgs/:id/status", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const active = req.body?.is_active;
+
+  if (!Number.isSafeInteger(id) || id <= 0 || typeof active !== "boolean") {
+    res.status(400).json({ error: "A valid organisation ID and activation status are required." });
+    return;
+  }
+
+  const org = db.prepare("SELECT id, name, is_active FROM organisations WHERE id = ?").get(id) as
+    | { id: number; name: string; is_active: number }
+    | undefined;
+
+  if (!org) {
+    res.status(404).json({ error: "Organisation not found." });
+    return;
+  }
+
+  if (Boolean(org.is_active) === active) {
+    res.json({ updated: false, id, is_active: active });
+    return;
+  }
+
+  const reason = String(req.body?.reason || "").trim();
+  if (reason.length < 5 || reason.length > 500) {
+    res.status(400).json({ error: "Please provide an administrative reason between 5 and 500 characters." });
+    return;
+  }
+
+  db.prepare("UPDATE organisations SET is_active = ?, updated_at = datetime('now') WHERE id = ?")
+    .run(active ? 1 : 0, id);
+
+  logAudit(req.user!.id, active ? "admin.activate_organisation" : "admin.deactivate_organisation", req, {
+    org_id: id, organisation_name: org.name, reason,
+  });
+
+  res.json({ updated: true, id, is_active: active });
+});
+app.get("/api/admin/users", requireAdmin, (_req, res) => {
+  const users = db.prepare(
+    `SELECT u.id, u.email, u.role, u.org_id, u.is_active, u.last_login, u.created_at,
+            o.name AS org_name
+     FROM users u
+     LEFT JOIN organisations o ON o.id = u.org_id
+     ORDER BY u.created_at DESC`
+  ).all();
+
+  res.json(users);
+});
+
+app.put("/api/admin/users/:id", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid user ID." });
+    return;
+  }
+
+  const existing = db.prepare("SELECT id, email, role, org_id, is_active FROM users WHERE id = ?").get(id) as
+    | { id: number; email: string; role: string; org_id: number | null; is_active: number }
+    | undefined;
+
+  if (!existing) {
+    res.status(404).json({ error: "User not found." });
+    return;
+  }
+
+  const email = String(req.body?.email ?? existing.email).trim().toLowerCase();
+  const role = String(req.body?.role ?? existing.role);
+  const orgIdRaw = req.body?.org_id === undefined ? existing.org_id : req.body.org_id;
+  const orgId = orgIdRaw === null || orgIdRaw === "" ? null : Number(orgIdRaw);
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254 ||
+      !["org_user", "super_admin"].includes(role) ||
+      (orgId !== null && (!Number.isSafeInteger(orgId) || orgId <= 0))) {
+    res.status(400).json({ error: "Please provide a valid email, role and organisation." });
+    return;
+  }
+
+  if (role === "org_user" && !orgId) {
+    res.status(400).json({ error: "An organisation user must be assigned to an organisation." });
+    return;
+  }
+
+  if (orgId !== null && !db.prepare("SELECT id FROM organisations WHERE id = ?").get(orgId)) {
+    res.status(400).json({ error: "The selected organisation does not exist." });
+    return;
+  }
+
+  const duplicate = db.prepare("SELECT id FROM users WHERE email = ? AND id <> ?").get(email, id);
+  if (duplicate) {
+    res.status(409).json({ error: "That email address is already assigned to another account." });
+    return;
+  }
+
+  if (id === req.user!.id && (role !== "super_admin" || !existing.is_active)) {
+    res.status(400).json({ error: "You cannot demote or deactivate your own Super Admin account." });
+    return;
+  }
+
+  if (existing.role === "super_admin" && existing.is_active &&
+      (role !== "super_admin" || !existing.is_active)) {
+    const count = db.prepare(
+      "SELECT COUNT(*) AS total FROM users WHERE role = 'super_admin' AND is_active = 1"
+    ).get() as { total: number };
+
+    if (count.total <= 1) {
+      res.status(400).json({ error: "The last active Super Admin account cannot be demoted or deactivated." });
+      return;
+    }
+  }
+
+  db.prepare("UPDATE users SET email = ?, role = ?, org_id = ? WHERE id = ?")
+    .run(email, role, orgId, id);
+
+  logAudit(req.user!.id, "admin.update_user", req, {
+    target_user_id: id,
+    previous_email: existing.email,
+    email,
+    previous_role: existing.role,
+    role,
+    org_id: orgId,
+  });
+
+  res.json({ updated: true, id, email, role, org_id: orgId });
+});
+
+app.put("/api/admin/users/:id/status", requireAdmin, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const active = req.body?.is_active;
+
+  if (!Number.isSafeInteger(id) || id <= 0 || typeof active !== "boolean") {
+    res.status(400).json({ error: "A valid user ID and activation status are required." });
+    return;
+  }
+
+  const user = db.prepare("SELECT id, email, role, is_active FROM users WHERE id = ?").get(id) as
+    | { id: number; email: string; role: string; is_active: number }
+    | undefined;
+
+  if (!user) {
+    res.status(404).json({ error: "User not found." });
+    return;
+  }
+
+  if (id === req.user!.id && !active) {
+    res.status(400).json({ error: "You cannot deactivate your own account." });
+    return;
+  }
+
+  if (user.role === "super_admin" && user.is_active && !active) {
+    const count = db.prepare(
+      "SELECT COUNT(*) AS total FROM users WHERE role = 'super_admin' AND is_active = 1"
+    ).get() as { total: number };
+
+    if (count.total <= 1) {
+      res.status(400).json({ error: "The last active Super Admin account cannot be deactivated." });
+      return;
+    }
+  }
+
+  const reason = String(req.body?.reason || "").trim();
+  if (reason.length < 5 || reason.length > 500) {
+    res.status(400).json({ error: "Please provide an administrative reason between 5 and 500 characters." });
+    return;
+  }
+
+  db.prepare("UPDATE users SET is_active = ? WHERE id = ?").run(active ? 1 : 0, id);
+
+  logAudit(req.user!.id, active ? "admin.activate_user" : "admin.deactivate_user", req, {
+    target_user_id: id, email: user.email, reason,
+  });
+
+  res.json({ updated: true, id, is_active: active });
+});
 app.get("/api/admin/source-docs", requireAdmin, (_req, res) => {
   const docs = db
     .prepare(

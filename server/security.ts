@@ -1,4 +1,4 @@
-﻿import crypto from "node:crypto";
+import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import type { Request, Response, NextFunction } from "express";
@@ -150,10 +150,16 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
       res.status(401).json({ error: "Invalid access token." });
       return;
     }
-    const row = db.prepare("SELECT id, email, role, org_id, is_active FROM users WHERE id = ?").get(decoded.sub) as
-      | { id: number; email: string; role: string; org_id: number | null; is_active: number }
+    const row = db.prepare(
+      `SELECT u.id, u.email, u.role, u.org_id, u.is_active,
+              o.is_active AS org_is_active
+       FROM users u
+       LEFT JOIN organisations o ON o.id = u.org_id
+       WHERE u.id = ?`
+    ).get(decoded.sub) as
+      | { id: number; email: string; role: string; org_id: number | null; is_active: number; org_is_active: number | null }
       | undefined;
-    if (!row || !row.is_active) {
+    if (!row || !row.is_active || (row.role === "org_user" && (!row.org_id || !row.org_is_active))) {
       res.status(401).json({ error: "Account inactive or not found." });
       return;
     }

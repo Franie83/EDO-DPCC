@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { Trash2, Upload, Plus, CheckCircle2, AlertTriangle, RotateCcw, Pencil, Power } from "lucide-react";
 import { WorkspaceLayout } from "../components/Layout";
 import { api } from "../lib/api";
 
-type TabKey = "overview" | "knowledge" | "fees" | "orgs" | "payments" | "audit";
+type TabKey = "overview" | "knowledge" | "fees" | "orgs" | "users" | "payments" | "audit";
 
 interface TierDraft {
   min_staff: string;
@@ -13,6 +14,7 @@ interface TierDraft {
 }
 
 export default function Admin() {
+  const navigate = useNavigate();
   const [tab, setTab] = useState<TabKey>("overview");
   const [dashboard, setDashboard] = useState<any>(null);
   const [securityCheck, setSecurityCheck] = useState<Record<string, any> | null>(null);
@@ -20,6 +22,7 @@ export default function Admin() {
   const [sourceDocs, setSourceDocs] = useState<any[]>([]);
   const [feeItems, setFeeItems] = useState<any[]>([]);
   const [orgs, setOrgs] = useState<any[]>([]);
+  const [users, setUsers] = useState<any[]>([]);
   const [payments, setPayments] = useState<any[]>([]);
   const [logs, setLogs] = useState<any[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
@@ -44,13 +47,14 @@ export default function Admin() {
   const [tiers, setTiers] = useState<TierDraft[]>([{ min_staff: "1", max_staff: "", price: "", label: "" }]);
 
   const loadAll = async () => {
-    const [d, s, setRes, sd, fi, o, p, l] = await Promise.all([
+    const [d, s, setRes, sd, fi, o, u, p, l] = await Promise.all([
       api.get("/api/admin/dashboard"),
       api.get("/api/admin/security-check"),
       api.get("/api/admin/settings"),
       api.get("/api/admin/source-docs"),
       api.get("/api/pricing/fee-items"),
       api.get("/api/admin/orgs"),
+      api.get("/api/admin/users"),
       api.get("/api/payments"),
       api.get("/api/admin/audit-logs"),
     ]);
@@ -60,6 +64,7 @@ export default function Admin() {
     setSourceDocs(sd.data);
     setFeeItems(fi.data);
     setOrgs(o.data);
+    setUsers(u.data);
     setPayments(p.data);
     setLogs(l.data);
   };
@@ -257,6 +262,75 @@ export default function Admin() {
     }
   };
 
+  const handleEditOrganisation = (org: any) => {
+    navigate(`/admin/organisations/${org.id}/profile`);
+  };
+
+  const handleToggleOrganisation = async (org: any) => {
+    const next = !Boolean(org.is_active);
+    const action = next ? "reactivate" : "deactivate";
+    if (!window.confirm(`${action.toUpperCase()} "${org.name}"? ${next ? "Its users will regain access." : "All organisation users will immediately lose access. Its records will be preserved."}`)) return;
+
+    const reason = window.prompt(`Reason for ${action} organisation "${org.name}":`);
+    if (reason === null) return;
+    if (reason.trim().length < 5) {
+      setError("Please provide a reason of at least 5 characters.");
+      return;
+    }
+
+    try {
+      await api.put(`/api/admin/orgs/${org.id}/status`, { is_active: next, reason: reason.trim() });
+      setNotice(`${org.name} has been ${next ? "reactivated" : "deactivated"}. Existing records were preserved.`);
+      setError(null);
+      await loadAll();
+    } catch (err: any) {
+      setError(err?.response?.data?.error || `Failed to ${action} organisation.`);
+    }
+  };
+
+  const handleEditUser = async (user: any) => {
+    const email = window.prompt("User email:", user.email);
+    if (email === null) return;
+    const role = window.prompt('Role: enter "org_user" or "super_admin".', user.role);
+    if (role === null) return;
+    const orgRaw = window.prompt("Organisation ID (leave blank only for Super Admin):", user.org_id ?? "");
+    if (orgRaw === null) return;
+
+    try {
+      await api.put(`/api/admin/users/${user.id}`, {
+        email: email.trim(),
+        role: role.trim(),
+        org_id: orgRaw.trim() === "" ? null : Number(orgRaw),
+      });
+      setNotice(`Updated user account ${email.trim()}.`);
+      setError(null);
+      await loadAll();
+    } catch (err: any) {
+      setError(err?.response?.data?.error || "Failed to update user account.");
+    }
+  };
+
+  const handleToggleUser = async (user: any) => {
+    const next = !Boolean(user.is_active);
+    const action = next ? "reactivate" : "deactivate";
+    if (!window.confirm(`${action.toUpperCase()} account ${user.email}?`)) return;
+
+    const reason = window.prompt(`Reason for ${action} account ${user.email}:`);
+    if (reason === null) return;
+    if (reason.trim().length < 5) {
+      setError("Please provide a reason of at least 5 characters.");
+      return;
+    }
+
+    try {
+      await api.put(`/api/admin/users/${user.id}/status`, { is_active: next, reason: reason.trim() });
+      setNotice(`${user.email} has been ${next ? "reactivated" : "deactivated"}.`);
+      setError(null);
+      await loadAll();
+    } catch (err: any) {
+      setError(err?.response?.data?.error || `Failed to ${action} user.`);
+    }
+  };
   const handleOverride = async (orgId: number) => {
     const raw = window.prompt("Enter custom override fee in NGN (leave blank to clear override):");
     if (raw === null) return;
@@ -308,6 +382,7 @@ export default function Admin() {
     { key: "knowledge", label: "Ground Truth Docs" },
     { key: "fees", label: "Fee Items & Tiers" },
     { key: "orgs", label: "Organisations" },
+    { key: "users", label: "Users" },
     { key: "payments", label: "Payments" },
     { key: "audit", label: "Audit Logs" },
   ];
@@ -731,6 +806,7 @@ export default function Admin() {
                 <th className="py-2 pr-4">Latest Score</th>
                 <th className="py-2 pr-4">Fee Override</th>
                 <th className="py-2 pr-4">Payment Access</th>
+                <th className="py-2 pr-4">Status</th>
                 <th className="py-2">Actions</th>
               </tr>
             </thead>
@@ -750,8 +826,19 @@ export default function Admin() {
                       {o.has_paid_access ? "Paid & Active" : "Unpaid"}
                     </span>
                   </td>
+                  <td className="py-3 pr-4">
+                    <span className={o.is_active ? "font-semibold text-[#008751]" : "font-semibold text-[#E4002B]"}>
+                      {o.is_active ? "Active" : "Deactivated"}
+                    </span>
+                  </td>
                   <td className="py-3">
                     <div className="flex flex-col items-start gap-2">
+                      <button onClick={() => handleEditOrganisation(o)} className="font-semibold text-[#008751] hover:underline">
+                        Edit Organisation
+                      </button>
+                      <button onClick={() => handleToggleOrganisation(o)} className="font-semibold text-[#E4002B] hover:underline">
+                        {o.is_active ? "Deactivate Organisation" : "Reactivate Organisation"}
+                      </button>
                       <button onClick={() => handleOverride(o.id)} className="font-semibold text-[#008751] hover:underline">
                         Override Fee
                       </button>
@@ -774,6 +861,56 @@ export default function Admin() {
         </div>
       )}
 
+      {tab === "users" && (
+        <div className="rounded-xl border border-[#D9EAE0] bg-white p-6 overflow-x-auto">
+          <div className="mb-4">
+            <h2 className="font-display text-sm font-semibold text-[#0A2E1A]">Platform User Accounts</h2>
+            <p className="mt-1 text-xs text-[#3B5E4A]">
+              Manage account email, role, organisation assignment and access status. Deactivation preserves account history.
+            </p>
+          </div>
+          <table className="w-full text-left text-xs tabular-nums">
+            <thead className="border-b border-[#D9EAE0] text-[#3B5E4A]">
+              <tr>
+                <th className="py-2 pr-4">Email</th>
+                <th className="py-2 pr-4">Role</th>
+                <th className="py-2 pr-4">Organisation</th>
+                <th className="py-2 pr-4">Status</th>
+                <th className="py-2 pr-4">Last Login</th>
+                <th className="py-2">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#D9EAE0]">
+              {users.map((u) => (
+                <tr key={u.id}>
+                  <td className="py-3 pr-4 font-semibold">{u.email}</td>
+                  <td className="py-3 pr-4">{u.role === "super_admin" ? "Super Admin" : "Organisation User"}</td>
+                  <td className="py-3 pr-4">{u.org_name || (u.role === "super_admin" ? "Platform" : "Unassigned")}</td>
+                  <td className="py-3 pr-4">
+                    <span className={u.is_active ? "font-semibold text-[#008751]" : "font-semibold text-[#E4002B]"}>
+                      {u.is_active ? "Active" : "Deactivated"}
+                    </span>
+                  </td>
+                  <td className="py-3 pr-4 font-mono">{u.last_login || "Never"}</td>
+                  <td className="py-3">
+                    <div className="flex flex-col items-start gap-2">
+                      <button onClick={() => handleEditUser(u)} className="font-semibold text-[#008751] hover:underline">
+                        Edit User
+                      </button>
+                      <button onClick={() => handleToggleUser(u)} className="font-semibold text-[#E4002B] hover:underline">
+                        {u.is_active ? "Deactivate" : "Reactivate"}
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+              {users.length === 0 && (
+                <tr><td colSpan={6} className="py-4 text-[#3B5E4A]">No user accounts found.</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
       {tab === "payments" && (
         <div className="rounded-xl border border-[#D9EAE0] bg-white p-6 overflow-x-auto">
           <table className="w-full text-left text-xs tabular-nums">

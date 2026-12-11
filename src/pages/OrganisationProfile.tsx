@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { useNavigate, useParams } from "react-router-dom";
 import { WorkspaceLayout } from "../components/Layout";
 import { useAuthStore } from "../store/authStore";
 import { api } from "../lib/api";
@@ -17,7 +18,10 @@ const DATA_CATEGORIES = [
 ];
 
 export default function OrganisationProfile() {
-  const { org, fetchOrgContext, logout } = useAuthStore();
+  const { org, fetchOrgContext, logout, user } = useAuthStore();
+  const { id: routeOrgId } = useParams<{ id: string }>();
+  const navigate = useNavigate();
+  const adminOrgId = user?.role === "super_admin" ? routeOrgId : undefined;
   const [name, setName] = useState("");
   const [rcNumber, setRcNumber] = useState("");
   const [sector, setSector] = useState("Technology & Digital Services");
@@ -41,16 +45,17 @@ export default function OrganisationProfile() {
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [staffNotice, setStaffNotice] = useState<string | null>(null);
+  const [loadingProfile, setLoadingProfile] = useState(Boolean(adminOrgId));
 
-  useEffect(() => {
-    if (!org) return;
-    setName(org.name || "");
-    setRcNumber(org.rc_number || "");
-    setSector(org.sector || "Technology & Digital Services");
-    setWebsite(org.website || "");
-    setStaffCount(org.number_of_staff || 1);
-    setDataSubjects(org.number_of_data_subjects || 0);
-    const p = org.profile || {};
+  const populateProfile = (source: any) => {
+    setName(source.name || "");
+    setRcNumber(source.rc_number || "");
+    setSector(source.sector || "Technology & Digital Services");
+    setWebsite(source.website || "");
+    setStaffCount(source.number_of_staff || 1);
+    setDataSubjects(source.number_of_data_subjects || 0);
+
+    const p = source.profile || {};
     setAddress(p.address || "");
     setContactName(p.contact_name || "");
     setContactEmail(p.contact_email || "");
@@ -64,7 +69,41 @@ export default function OrganisationProfile() {
     setDpoName(p.dpo_name || "");
     setDpoEmail(p.dpo_email || "");
     setDpoPhone(p.dpo_phone || "");
-  }, [org]);
+  };
+
+  useEffect(() => {
+    if (adminOrgId) return;
+    if (org) populateProfile(org);
+  }, [org, adminOrgId]);
+
+  useEffect(() => {
+    if (!adminOrgId) return;
+
+    let cancelled = false;
+
+    setLoadingProfile(true);
+    setNotice(null);
+
+    api.get(`/api/admin/orgs/${adminOrgId}/profile`)
+      .then((res) => {
+        if (!cancelled) {
+          if (!res.data.org) throw new Error("Organisation not found.");
+          populateProfile(res.data.org);
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          setNotice(error.response?.data?.error || error.message || "Unable to load organisation profile.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingProfile(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [adminOrgId]);
 
   useEffect(() => {
     api
@@ -83,7 +122,10 @@ export default function OrganisationProfile() {
     setNotice(null);
     setStaffNotice(null);
     try {
-      const res = await api.put("/api/org/me", {
+      const saveUrl = adminOrgId
+        ? `/api/admin/orgs/${adminOrgId}/profile`
+        : "/api/org/me";
+      const res = await api.put(saveUrl, {
         name,
         rc_number: rcNumber,
         sector,
@@ -106,8 +148,10 @@ export default function OrganisationProfile() {
           dpo_phone: dpoPhone,
         },
       });
-      await fetchOrgContext();
-      setNotice("Organisation profile saved. All generated policies will reflect these details.");
+      if (!adminOrgId) await fetchOrgContext();
+      setNotice(adminOrgId
+        ? "Organisation profile updated successfully."
+        : "Organisation profile saved. All generated policies will reflect these details.");
       if (res.data.staff_changed_message) {
         setStaffNotice(res.data.staff_changed_message);
       }
@@ -122,8 +166,21 @@ export default function OrganisationProfile() {
     await logout();
   };
 
+  if (loadingProfile) {
+    return (
+      <WorkspaceLayout breadcrumb="Admin / Organisations" title="Loading Organisation Profile">
+        <p className="rounded-xl border border-[#D9EAE0] bg-white p-6 text-sm text-[#3B5E4A]">
+          Loading organisation profile...
+        </p>
+      </WorkspaceLayout>
+    );
+  }
+
   return (
-    <WorkspaceLayout breadcrumb="Workspace / Onboarding & Profile" title="Organisation Compliance Profile">
+    <WorkspaceLayout
+      breadcrumb={adminOrgId ? "Admin / Organisations / Edit Profile" : "Workspace / Onboarding & Profile"}
+      title={adminOrgId ? "Edit Organisation Profile" : "Organisation Compliance Profile"}
+    >
       <form onSubmit={handleSave} className="space-y-6">
         {staffNotice && (
           <div className="rounded-xl border border-[#008751] bg-white p-4 text-sm font-medium text-[#0A2E1A]">
@@ -292,13 +349,24 @@ export default function OrganisationProfile() {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <button
-            type="button"
-            onClick={handleErasure}
-            className="rounded-lg border border-[#E4002B]/40 px-4 py-2 text-xs font-semibold text-[#E4002B] hover:bg-[#E4002B]/5"
-          >
-            Request Right to Erasure (Delete Data)
-          </button>
+          {!adminOrgId && (
+            <button
+              type="button"
+              onClick={handleErasure}
+              className="rounded-lg border border-[#E4002B]/40 px-4 py-2 text-xs font-semibold text-[#E4002B] hover:bg-[#E4002B]/5"
+            >
+              Request Right to Erasure (Delete Data)
+            </button>
+          )}
+          {adminOrgId && (
+            <button
+              type="button"
+              onClick={() => navigate("/admin")}
+              className="rounded-lg border border-[#D9EAE0] px-4 py-2 text-xs font-semibold text-[#0A2E1A] hover:bg-[#F8FFF9]"
+            >
+              Return to Admin Console
+            </button>
+          )}
 
           <button
             disabled={saving}
