@@ -182,7 +182,7 @@ export function validateMagicBytes(buffer: Buffer, ext: string): { ok: boolean; 
 }
 
 export function logAudit(userId: number | null, action: string, req: Request, details: Record<string, unknown> = {}) {
-  const ip = (req.headers["x-forwarded-for"] as string) || req.socket.remoteAddress || "unknown";
+  const ip = req.ip || req.socket.remoteAddress || "unknown";
   const ua = (req.headers["user-agent"] || "").slice(0, 500);
   db.prepare("INSERT INTO audit_logs (user_id, action, ip_address, user_agent, details_json) VALUES (?, ?, ?, ?, ?)").run(
     userId,
@@ -243,7 +243,7 @@ export function requireAdmin(req: AuthedRequest, res: Response, next: NextFuncti
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 export function rateLimit(maxPerMin: number) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const key = `${req.path}:${(req.headers["x-forwarded-for"] as string) || req.ip || "local"}`;
+    const key = `${req.path}:${req.ip || req.socket.remoteAddress || "local"}`;
     const now = Date.now();
     const existing = rateBuckets.get(key);
     if (!existing || existing.resetAt < now) {

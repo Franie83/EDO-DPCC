@@ -232,6 +232,31 @@ export function initDatabase() {
   if (!pageColumns.some((column) => column.name === "deleted_at")) {
     db.exec("ALTER TABLE pages ADD COLUMN deleted_at TEXT");
   }
+
+  // Milestone 8B.4: auditable Paystack refund attempts.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS payment_refunds (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      payment_id INTEGER NOT NULL REFERENCES payments(id) ON DELETE CASCADE,
+      reference TEXT NOT NULL UNIQUE,
+      provider_refund_id TEXT,
+      amount INTEGER NOT NULL,
+      currency TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'initiating',
+      provider_status TEXT,
+      failure_reason TEXT,
+      created_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      processed_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_payment_refunds_payment_id
+      ON payment_refunds(payment_id);
+
+    CREATE INDEX IF NOT EXISTS idx_payment_refunds_status
+      ON payment_refunds(status);
+  `);
   seedInitialData();
   migrateCleanup();
 }

@@ -1613,70 +1613,855 @@ app.post("/api/payments/initialize", requireAuth, async (req: AuthedRequest, res
 
 app.get("/api/payments/verify/:reference", requireAuth, async (req: AuthedRequest, res) => {
   const ref = String(req.params.reference);
-  const payment = db.prepare("SELECT * FROM payments WHERE reference = ?").get(ref) as
-    | { id: number; org_id: number; status: string; payment_provider: string; total_amount: number }
+
+  const payment = db.prepare(
+    "SELECT id, org_id, status, payment_provider, total_amount, currency FROM payments WHERE reference = ?"
+  ).get(ref) as
+    | {
+        id: number;
+        org_id: number;
+        status: string;
+        payment_provider: string;
+        total_amount: number;
+        currency: string;
+      }
     | undefined;
+
   if (!payment || (req.user?.role !== "super_admin" && payment.org_id !== req.user?.org_id)) {
     res.status(404).json({ error: "Payment not found." });
     return;
   }
-  if (payment.payment_provider === "mock" || payment.status === "success") {
+
+  if (payment.payment_provider === "mock" || payment.status !== "pending") {
     res.json({ reference: ref, status: payment.status });
     return;
   }
-  const secretKey = process.env.PAYSTACK_SECRET_KEY;
-  const verifyRes = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(ref)}`, {
-    headers: { Authorization: `Bearer ${secretKey}` },
-  });
-  const verifyJson = (await verifyRes.json()) as { data?: { status: string; amount: number } };
-  if (verifyJson.data?.status === "success" && Number(verifyJson.data.amount) === payment.total_amount * 100) {
-    db.prepare("UPDATE payments SET status = 'success', paid_at = datetime('now') WHERE id = ?").run(payment.id);
-    db.prepare("DELETE FROM org_payment_access_revocations WHERE org_id = ?").run(payment.org_id);
-    logAudit(req.user!.id, "payments.verify_success", req, { reference: ref });
-    res.json({ reference: ref, status: "success" });
+
+  if (payment.payment_provider !== "paystack") {
+    res.status(409).json({ error: "Unsupported payment provider." });
     return;
   }
-  res.json({ reference: ref, status: payment.status });
+
+  const secretKey = process.env.PAYSTACK_SECRET_KEY;
+
+  if (!secretKey) {
+    res.status(503).json({ error: "Payment verification is not configured." });
+    return;
+  }
+
+  try {
+    const verifyRes = await fetch(
+      `https://api.paystack.co/transaction/verify/${encodeURIComponent(ref)}`,
+      {
+        headers: { Authorization: `Bearer ${secretKey}` },
+      }
+    );
+
+    const verifyJson = (await verifyRes.json()) as {
+      status?: boolean;
+      data?: {
+        reference?: string;
+        status?: string;
+        amount?: number;
+        currency?: string;
+      };
+    };
+
+    if (!verifyRes.ok || !verifyJson.status) {
+      res.status(502).json({ error: "The payment provider could not verify this transaction." });
+      return;
+    }
+
+    const verified = verifyJson.data;
+
+    if (
+      verified?.status === "success" &&
+      verified.reference === ref &&
+      Number(verified.amount) === payment.total_amount * 100 &&
+      String(verified.currency || "").toUpperCase() === payment.currency.toUpperCase()
+    ) {
+      const update = db.prepare(
+        `UPDATE payments
+         SET status = 'success', paid_at = datetime('now')
+         WHERE id = ? AND status = 'pending' AND payment_provider = 'paystack'`
+      ).run(payment.id);
+
+      if (Number(update.changes) > 0) {
+        db.prepare("DELETE FROM org_payment_access_revocations WHERE org_id = ?").run(payment.org_id);
+
+        logAudit(req.user!.id, "payments.verify_success", req, {
+          reference: ref,
+          org_id: payment.org_id,
+          amount: payment.total_amount,
+          currency: payment.currency,
+        });
+      }
+    }
+
+    const latest = db.prepare(
+      "SELECT status FROM payments WHERE id = ?"
+    ).get(payment.id) as { status: string } | undefined;
+
+    res.json({ reference: ref, status: latest?.status || payment.status });
+  } catch {
+    res.status(502).json({ error: "Payment verification could not be completed. Please retry." });
+  }
 });
 
 app.post("/api/payments/webhook", (req, res) => {
-  const sig = String(req.headers["x-paystack-signature"] || "");
-  const secret = process.env.PAYSTACK_SECRET_KEY || "";
-  const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody || Buffer.from(JSON.stringify(req.body));
-  const computed = crypto.createHmac("sha512", secret).update(rawBody).digest("hex");
-  if (!secret || !sig || !crypto.timingSafeEqual(Buffer.from(computed), Buffer.from(sig))) {
+  const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody;
+
+  // Paystack signatures must be calculated from the exact bytes received.
+  // Never substitute JSON.stringify(req.body), because it changes the signed payload.
+  if (!Buffer.isBuffer(rawBody)) {
+    res.status(400).json({ error: "Original webhook request body is unavailable." });
+    return;
+  }
+
+  const paystackSignature = String(req.headers["paystack-signature"] || "").trim();
+  const legacySignature = String(req.headers["x-paystack-signature"] || "").trim();
+
+  let signatureValid = false;
+
+  if (paystackSignature) {
+    // Current Paystack format:
+    // t=<unix-seconds>,v1=<key-id>:<128-char-hex-signature>[,v1=...]
+    const signingSecret = process.env.PAYSTACK_WEBHOOK_SECRET || "";
+
+    if (!signingSecret) {
+      res.status(503).json({ error: "Paystack webhook signing secret is not configured." });
+      return;
+    }
+
+    const fields = paystackSignature.split(",").map((part) => part.trim());
+    const timestampFields = fields.filter((part) => part.startsWith("t="));
+    const signatureFields = fields.filter((part) => part.startsWith("v1="));
+
+    if (timestampFields.length !== 1 || signatureFields.length < 1) {
+      res.status(401).json({ error: "Invalid Paystack signature." });
+      return;
+    }
+
+    const timestampText = timestampFields[0].slice(2);
+    if (!/^[0-9]{1,12}$/.test(timestampText)) {
+      res.status(401).json({ error: "Invalid Paystack signature." });
+      return;
+    }
+
+    const timestampSeconds = Number(timestampText);
+    const nowSeconds = Math.floor(Date.now() / 1000);
+
+    if (
+      !Number.isSafeInteger(timestampSeconds) ||
+      Math.abs(nowSeconds - timestampSeconds) > 300
+    ) {
+      res.status(401).json({ error: "Paystack signature timestamp is outside the allowed window." });
+      return;
+    }
+
+    const computedSignature = crypto
+      .createHmac("sha512", signingSecret)
+      .update(`${timestampText}.`)
+      .update(rawBody)
+      .digest();
+
+    // Paystack may send multiple v1 values; accept any valid signature for the configured active secret.
+    for (const field of signatureFields) {
+      const value = field.slice(3);
+      const separator = value.lastIndexOf(":");
+
+      if (separator <= 0) continue;
+
+      const keyId = value.slice(0, separator);
+      const hexSignature = value.slice(separator + 1);
+
+      if (
+        !/^[A-Za-z0-9_-]{1,128}$/.test(keyId) ||
+        !/^[a-f0-9]{128}$/i.test(hexSignature)
+      ) {
+        continue;
+      }
+
+      const suppliedSignature = Buffer.from(hexSignature, "hex");
+
+      if (
+        suppliedSignature.length === computedSignature.length &&
+        crypto.timingSafeEqual(computedSignature, suppliedSignature)
+      ) {
+        signatureValid = true;
+      }
+    }
+  } else {
+    // Backward compatibility for Paystack's legacy header.
+    const secret = process.env.PAYSTACK_SECRET_KEY || "";
+
+    if (!secret || !/^[a-f0-9]{128}$/i.test(legacySignature)) {
+      res.status(401).json({ error: "Invalid Paystack signature." });
+      return;
+    }
+
+    const suppliedSignature = Buffer.from(legacySignature, "hex");
+    const computedSignature = crypto
+      .createHmac("sha512", secret)
+      .update(rawBody)
+      .digest();
+
+    signatureValid =
+      suppliedSignature.length === computedSignature.length &&
+      crypto.timingSafeEqual(computedSignature, suppliedSignature);
+  }
+
+  if (!signatureValid) {
     res.status(401).json({ error: "Invalid Paystack signature." });
     return;
   }
+
   if (req.body?.event === "charge.success") {
     const ref = String(req.body?.data?.reference || "");
-    const amountKobo = Number(req.body?.data?.amount || 0);
-    const payment = db.prepare("SELECT id, status, total_amount FROM payments WHERE reference = ?").get(ref) as
-      | { id: number; status: string; total_amount: number }
-      | undefined;
-    if (payment && payment.status !== "success" && amountKobo === payment.total_amount * 100) {
-      db.prepare("UPDATE payments SET status = 'success', paid_at = datetime('now') WHERE id = ?").run(payment.id);
-      const paymentOrg = db.prepare("SELECT org_id FROM payments WHERE id = ?").get(payment.id) as { org_id: number } | undefined;
-      if (paymentOrg) {
-        db.prepare("DELETE FROM org_payment_access_revocations WHERE org_id = ?").run(paymentOrg.org_id);
+    const amountKobo = Number(req.body?.data?.amount);
+    const currency = String(req.body?.data?.currency || "").toUpperCase();
+
+    if (ref && Number.isSafeInteger(amountKobo) && amountKobo > 0) {
+      const payment = db.prepare(
+        `SELECT id, org_id, status, total_amount, currency, payment_provider
+         FROM payments WHERE reference = ?`
+      ).get(ref) as
+        | {
+            id: number;
+            org_id: number;
+            status: string;
+            total_amount: number;
+            currency: string;
+            payment_provider: string;
+          }
+        | undefined;
+
+      if (
+        payment &&
+        payment.payment_provider === "paystack" &&
+        payment.status === "pending" &&
+        amountKobo === payment.total_amount * 100 &&
+        currency === payment.currency.toUpperCase()
+      ) {
+        const update = db.prepare(
+          `UPDATE payments
+           SET status = 'success', paid_at = datetime('now')
+           WHERE id = ? AND status = 'pending' AND payment_provider = 'paystack'`
+        ).run(payment.id);
+
+        if (Number(update.changes) > 0) {
+          db.prepare(
+            "DELETE FROM org_payment_access_revocations WHERE org_id = ?"
+          ).run(payment.org_id);
+
+          logAudit(null, "payments.webhook_success", req, {
+            reference: ref,
+            org_id: payment.org_id,
+            amount: payment.total_amount,
+            currency: payment.currency,
+          });
+        }
       }
     }
   }
+
+  // Refund events must identify one exact local refund attempt.
+  // Do not fall back to the transaction reference: one payment can have
+  // more than one refund attempt, and that fallback is ambiguous.
+  const refundEvent = String(req.body?.event || "");
+  const refundEventStatuses: Record<string, string> = {
+    "refund.pending": "pending",
+    "refund.processing": "processing",
+    "refund.needs-attention": "needs-attention",
+    "refund.failed": "failed",
+    "refund.processed": "processed",
+  };
+
+  const nextRefundStatus = refundEventStatuses[refundEvent];
+
+  if (nextRefundStatus) {
+    const data = req.body?.data || {};
+    const providerRefundReference = String(data.refund_reference || "");
+    const providerRefundId = data.id == null ? "" : String(data.id);
+    const transactionReference = String(
+      data.transaction_reference || data.transaction?.reference || ""
+    );
+
+    if (providerRefundReference || providerRefundId) {
+      const matches = db.prepare(`
+        SELECT pr.id, pr.payment_id, pr.amount, pr.currency,
+               p.org_id, p.reference AS payment_reference, pr.status AS current_status
+        FROM payment_refunds pr
+        JOIN payments p ON p.id = pr.payment_id
+        WHERE (? <> '' AND pr.reference = ?)
+           OR (? <> '' AND pr.provider_refund_id = ?)
+        ORDER BY pr.id DESC
+      `).all(
+        providerRefundReference,
+        providerRefundReference,
+        providerRefundId,
+        providerRefundId
+      ) as Array<{
+        id: number;
+        payment_id: number;
+        amount: number;
+        currency: string;
+        org_id: number;
+        payment_reference: string;
+        current_status: string;
+      }>;
+
+      const refundRecord = matches.length === 1 ? matches[0] : undefined;
+      const eventAmount = Number(data.amount);
+      const eventCurrency = String(data.currency || "").toUpperCase();
+
+      if (
+        refundRecord &&
+        transactionReference === refundRecord.payment_reference &&
+        Number.isSafeInteger(eventAmount) &&
+        eventAmount === Number(refundRecord.amount) &&
+        eventCurrency === String(refundRecord.currency).toUpperCase() &&
+        refundRecord.current_status !== "processed"
+      ) {
+        const update = db.prepare(`
+          UPDATE payment_refunds
+          SET status = ?,
+              provider_status = ?,
+              provider_refund_id = COALESCE(provider_refund_id, ?),
+              updated_at = datetime('now'),
+              processed_at = CASE
+                WHEN ? = 'processed' THEN datetime('now')
+                ELSE processed_at
+              END
+          WHERE id = ? AND status <> 'processed'
+        `).run(
+          nextRefundStatus,
+          nextRefundStatus,
+          providerRefundId || null,
+          nextRefundStatus,
+          refundRecord.id
+        );
+
+        if (Number(update.changes) > 0 && nextRefundStatus === "processed") {
+          db.prepare(`
+            UPDATE payments
+            SET status = 'refunded'
+            WHERE id = ? AND status = 'success'
+          `).run(refundRecord.payment_id);
+
+          db.prepare(`
+            INSERT INTO org_payment_access_revocations (org_id, revoked_by, reason)
+            VALUES (?, NULL, ?)
+            ON CONFLICT(org_id) DO UPDATE SET
+              revoked_by = NULL,
+              reason = excluded.reason,
+              revoked_at = datetime('now')
+          `).run(
+            refundRecord.org_id,
+            `Paystack refund processed for payment ${refundRecord.payment_reference}`
+          );
+        }
+      }
+    }
+  }
+
   res.json({ received: true });
 });
+app.post("/api/payments/:reference/refund", requireAdmin, async (req: AuthedRequest, res) => {
+  const ref = String(req.params.reference || "").trim();
 
-app.post("/api/payments/:reference/refund", requireAdmin, (req: AuthedRequest, res) => {
-  const ref = String(req.params.reference);
-  const payment = db.prepare("SELECT id, status FROM payments WHERE reference = ?").get(ref) as { id: number; status: string } | undefined;
+  if (!ref) {
+    res.status(400).json({ error: "Payment reference is required." });
+    return;
+  }
+
+  const payment = db.prepare(`
+    SELECT id, org_id, status, payment_provider, total_amount, currency
+    FROM payments
+    WHERE reference = ?
+  `).get(ref) as {
+    id: number;
+    org_id: number;
+    status: string;
+    payment_provider: string;
+    total_amount: number;
+    currency: string;
+  } | undefined;
+
   if (!payment) {
     res.status(404).json({ error: "Payment not found." });
     return;
   }
-  db.prepare("UPDATE payments SET status = 'refunded' WHERE id = ?").run(payment.id);
-  logAudit(req.user!.id, "payments.refund", req, { reference: ref });
-  res.json({ reference: ref, status: "refunded" });
+
+  if (payment.payment_provider !== "paystack") {
+    res.status(409).json({
+      error: "Only verified Paystack payments can be refunded through this endpoint."
+    });
+    return;
+  }
+
+  if (payment.status !== "success") {
+    res.status(409).json({
+      error: "Only successful payments are eligible for a refund."
+    });
+    return;
+  }
+
+  const existingRefund = db.prepare(`
+    SELECT id, reference, status, provider_refund_id
+    FROM payment_refunds
+    WHERE payment_id = ?
+      AND status IN ('initiating', 'pending', 'processing', 'needs-attention', 'unknown')
+    ORDER BY id DESC
+    LIMIT 1
+  `).get(payment.id) as {
+    id: number;
+    reference: string;
+    status: string;
+    provider_refund_id: string | null;
+  } | undefined;
+
+  if (existingRefund) {
+    res.status(409).json({
+      error: "A refund attempt is already active or requires reconciliation. No duplicate request was sent.",
+      refund_reference: existingRefund.reference,
+      refund_status: existingRefund.status
+    });
+    return;
+  }
+
+  const secretKey = process.env.PAYSTACK_SECRET_KEY;
+
+  if (!secretKey) {
+    res.status(503).json({
+      error: "Paystack is not configured. No refund request was sent."
+    });
+    return;
+  }
+
+  const amountKobo = Math.round(Number(payment.total_amount) * 100);
+
+  if (!Number.isSafeInteger(amountKobo) || amountKobo <= 0) {
+    res.status(409).json({ error: "Payment amount is invalid." });
+    return;
+  }
+
+  const currency = String(payment.currency || "").toUpperCase();
+
+  if (!currency || currency !== "NGN") {
+    res.status(409).json({ error: "Unsupported payment currency for refund." });
+    return;
+  }
+
+  const refundReference = `EDORF-${crypto.randomBytes(16).toString("hex")}`;
+
+  const insert = db.prepare(`
+    INSERT INTO payment_refunds
+      (payment_id, reference, amount, currency, status, created_by)
+    VALUES (?, ?, ?, ?, 'initiating', ?)
+  `).run(
+    payment.id,
+    refundReference,
+    amountKobo,
+    currency,
+    req.user!.id
+  );
+
+  const refundId = Number(insert.lastInsertRowid);
+
+  try {
+    const providerResponse = await fetch("https://api.paystack.co/refund", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${secretKey}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        transaction: ref,
+        amount: amountKobo,
+        currency,
+        reference: refundReference,
+        merchant_note: `Refund request for payment ${ref}`
+      })
+    });
+
+    const providerJson = await providerResponse.json() as {
+      status?: boolean;
+      message?: string;
+      data?: {
+        id?: number | string;
+        reference?: string;
+        status?: string;
+      };
+    };
+
+    if (!providerResponse.ok || providerJson.status !== true || !providerJson.data) {
+      const reason = String(providerJson.message || "Paystack rejected the refund request.");
+
+      db.prepare(`
+        UPDATE payment_refunds
+        SET status = 'failed',
+            provider_status = 'failed',
+            failure_reason = ?,
+            updated_at = datetime('now')
+        WHERE id = ?
+      `).run(reason.slice(0, 500), refundId);
+
+      logAudit(req.user!.id, "payments.refund_failed", req, {
+        reference: ref,
+        refund_reference: refundReference
+      });
+
+      res.status(502).json({
+        error: "Paystack did not accept the refund request.",
+        refund_reference: refundReference,
+        details: reason
+      });
+      return;
+    }
+
+    const providerStatus = String(providerJson.data.status || "").toLowerCase();
+
+    const allowedStatuses = [
+      "pending",
+      "processing",
+      "needs-attention",
+      "processed",
+      "failed"
+    ];
+
+    const refundStatus = allowedStatuses.includes(providerStatus)
+      ? providerStatus
+      : "unknown";
+
+    db.prepare(`
+      UPDATE payment_refunds
+      SET provider_refund_id = ?,
+          provider_status = ?,
+          status = ?,
+          updated_at = datetime('now'),
+          processed_at = CASE WHEN ? = 'processed' THEN datetime('now') ELSE processed_at END
+      WHERE id = ?
+    `).run(
+      providerJson.data.id == null ? null : String(providerJson.data.id),
+      providerStatus || null,
+      refundStatus,
+      refundStatus,
+      refundId
+    );
+
+    // A provider response saying "processed" is the only response
+    // that permits the local payment to become refunded.
+    if (refundStatus === "processed") {
+      db.prepare(`
+        UPDATE payments
+        SET status = 'refunded'
+        WHERE id = ? AND status = 'success'
+      `).run(payment.id);
+
+      db.prepare(`
+        INSERT INTO org_payment_access_revocations (org_id, revoked_by, reason)
+        VALUES (?, ?, ?)
+        ON CONFLICT(org_id) DO UPDATE SET
+          revoked_by = excluded.revoked_by,
+          reason = excluded.reason,
+          revoked_at = datetime('now')
+      `).run(
+        payment.org_id,
+        req.user!.id,
+        `Paystack refund processed for payment ${ref}`
+      );
+    }
+
+    logAudit(req.user!.id, "payments.refund_initiated", req, {
+      reference: ref,
+      refund_reference: refundReference,
+      refund_status: refundStatus
+    });
+
+    res.status(202).json({
+      reference: ref,
+      refund_reference: refundReference,
+      status: refundStatus,
+      message: refundStatus === "processed"
+        ? "Paystack confirms that the refund has been processed."
+        : "Paystack accepted the refund request. The refund is not yet confirmed as completed."
+    });
+
+  } catch (error) {
+    // Network failure is ambiguous: Paystack may have received
+    // the request. Mark unknown and never automatically retry.
+    const reason = error instanceof Error ? error.message : "Unknown provider communication error.";
+
+    db.prepare(`
+      UPDATE payment_refunds
+      SET status = 'unknown',
+          failure_reason = ?,
+          updated_at = datetime('now')
+      WHERE id = ?
+    `).run(reason.slice(0, 500), refundId);
+
+    logAudit(req.user!.id, "payments.refund_unknown", req, {
+      reference: ref,
+      refund_reference: refundReference
+    });
+
+    res.status(202).json({
+      reference: ref,
+      refund_reference: refundReference,
+      status: "unknown",
+      message: "The provider response could not be confirmed. Reconcile this refund before attempting another request."
+    });
+  }
 });
 
+app.post("/api/payments/:reference/refunds/:refundReference/reconcile", requireAdmin, async (req: AuthedRequest, res) => {
+  const paymentReference = String(req.params.reference || "").trim();
+  const refundReference = String(req.params.refundReference || "").trim();
+
+  if (!paymentReference || !refundReference) {
+    res.status(400).json({ error: "Payment and refund references are required." });
+    return;
+  }
+
+  const secretKey = process.env.PAYSTACK_SECRET_KEY;
+  if (!secretKey) {
+    res.status(503).json({ error: "Paystack is not configured." });
+    return;
+  }
+
+  const refund = db.prepare(`
+    SELECT pr.id, pr.reference, pr.amount, pr.currency, pr.status,
+           p.id AS payment_id, p.org_id, p.reference AS payment_reference,
+           p.status AS payment_status, p.payment_provider
+    FROM payment_refunds pr
+    JOIN payments p ON p.id = pr.payment_id
+    WHERE p.reference = ? AND pr.reference = ?
+  `).get(paymentReference, refundReference) as {
+    id: number;
+    reference: string;
+    amount: number;
+    currency: string;
+    status: string;
+    payment_id: number;
+    org_id: number;
+    payment_reference: string;
+    payment_status: string;
+    payment_provider: string;
+  } | undefined;
+
+  if (!refund) {
+    res.status(404).json({ error: "Refund attempt not found for this payment." });
+    return;
+  }
+
+  if (refund.payment_provider !== "paystack") {
+    res.status(409).json({ error: "Only Paystack refund attempts can be reconciled." });
+    return;
+  }
+
+  if (["processed", "failed"].includes(refund.status)) {
+    res.status(409).json({
+      error: "This refund attempt is already in a terminal state.",
+      refund_status: refund.status
+    });
+    return;
+  }
+
+  if (!["initiating", "unknown", "pending", "processing", "needs-attention"].includes(refund.status)) {
+    res.status(409).json({
+      error: "This refund attempt is not eligible for reconciliation.",
+      refund_status: refund.status
+    });
+    return;
+  }
+
+  try {
+    // This is a read-only provider lookup. It never submits another refund.
+    const providerResponse = await fetch(
+      `https://api.paystack.co/refund?reference=${encodeURIComponent(refund.reference)}`,
+      {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${secretKey}`,
+          "Content-Type": "application/json"
+        }
+      }
+    );
+
+    const providerJson = await providerResponse.json() as {
+      status?: boolean;
+      message?: string;
+      data?: unknown;
+    };
+
+    if (!providerResponse.ok || providerJson.status !== true || !providerJson.data) {
+      res.status(502).json({
+        error: "Paystack refund lookup could not be confirmed. The local refund status was not changed."
+      });
+      return;
+    }
+
+    type PaystackRefundRecord = {
+      id?: number | string;
+      reference?: string;
+      transaction_reference?: string;
+      transaction?: { reference?: string } | string;
+      amount?: number | string;
+      currency?: string;
+      status?: string;
+    };
+
+    const providerRecords = (
+      Array.isArray(providerJson.data)
+        ? providerJson.data
+        : [providerJson.data]
+    ) as PaystackRefundRecord[];
+
+    const matchingRecords = providerRecords.filter(
+      (record) => String(record.reference || "") === refund.reference
+    );
+
+    if (matchingRecords.length !== 1) {
+      res.status(409).json({
+        error: "Paystack did not return exactly one matching refund. The local status was not changed.",
+        matches: matchingRecords.length
+      });
+      return;
+    }
+
+    const record = matchingRecords[0];
+    const providerTransactionReference = String(
+      record.transaction_reference ||
+      (typeof record.transaction === "string"
+        ? record.transaction
+        : record.transaction?.reference || "")
+    );
+    const providerAmount = Number(record.amount);
+    const providerCurrency = String(record.currency || "").toUpperCase();
+    const providerStatus = String(record.status || "").toLowerCase();
+
+    if (
+      providerTransactionReference !== refund.payment_reference ||
+      !Number.isSafeInteger(providerAmount) ||
+      providerAmount !== Number(refund.amount) ||
+      providerCurrency !== String(refund.currency).toUpperCase()
+    ) {
+      logAudit(req.user!.id, "payments.refund_reconcile_mismatch", req, {
+        reference: paymentReference,
+        refund_reference: refundReference
+      });
+
+      res.status(409).json({
+        error: "Paystack refund details do not match the local attempt. No local status was changed."
+      });
+      return;
+    }
+
+    const allowedStatuses = [
+      "pending",
+      "processing",
+      "needs-attention",
+      "processed",
+      "failed"
+    ];
+
+    if (!allowedStatuses.includes(providerStatus)) {
+      res.status(409).json({
+        error: "Paystack returned an unrecognized refund status. The local status was not changed."
+      });
+      return;
+    }
+
+    db.exec("BEGIN IMMEDIATE");
+
+    try {
+      const update = db.prepare(`
+        UPDATE payment_refunds
+        SET provider_refund_id = COALESCE(?, provider_refund_id),
+            provider_status = ?,
+            status = ?,
+            updated_at = datetime('now'),
+            failure_reason = CASE WHEN ? = 'failed' THEN failure_reason ELSE NULL END,
+            processed_at = CASE
+              WHEN ? = 'processed' THEN COALESCE(processed_at, datetime('now'))
+              ELSE processed_at
+            END
+        WHERE id = ? AND status NOT IN ('processed', 'failed')
+      `).run(
+        record.id == null ? null : String(record.id),
+        providerStatus,
+        providerStatus,
+        providerStatus,
+        providerStatus,
+        refund.id
+      );
+
+      if (Number(update.changes) === 0) {
+        db.exec("ROLLBACK");
+        res.status(409).json({
+          error: "The refund attempt changed while reconciliation was running. Reload its status."
+        });
+        return;
+      }
+
+      if (providerStatus === "processed") {
+        db.prepare(`
+          UPDATE payments
+          SET status = 'refunded'
+          WHERE id = ? AND status = 'success'
+        `).run(refund.payment_id);
+
+        db.prepare(`
+          INSERT INTO org_payment_access_revocations (org_id, revoked_by, reason)
+          VALUES (?, ?, ?)
+          ON CONFLICT(org_id) DO UPDATE SET
+            revoked_by = excluded.revoked_by,
+            reason = excluded.reason,
+            revoked_at = datetime('now')
+        `).run(
+          refund.org_id,
+          req.user!.id,
+          `Paystack refund processed for payment ${refund.payment_reference}`
+        );
+      }
+
+      db.exec("COMMIT");
+    } catch (transactionError) {
+      try {
+        db.exec("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Refund reconciliation rollback failed:", rollbackError);
+      }
+
+      throw transactionError;
+    }
+
+
+
+    logAudit(req.user!.id, "payments.refund_reconciled", req, {
+      reference: paymentReference,
+      refund_reference: refundReference,
+      refund_status: providerStatus
+    });
+
+    res.json({
+      reference: paymentReference,
+      refund_reference: refundReference,
+      status: providerStatus,
+      payment_status: providerStatus === "processed" ? "refunded" : refund.payment_status,
+      message: providerStatus === "processed"
+        ? "Paystack confirms that the refund has been processed."
+        : providerStatus === "failed"
+          ? "Paystack confirms that the refund failed. The original payment remains successful."
+          : "The refund is still being processed by Paystack."
+    });
+  } catch {
+    res.status(502).json({
+      error: "Paystack refund reconciliation could not be completed. The local status was not changed."
+    });
+  }
+});
 app.get("/api/payments/:reference/receipt", requireAuth, async (req: AuthedRequest, res) => {
   const ref = String(req.params.reference);
   const row = db
