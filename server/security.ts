@@ -4,21 +4,34 @@ import jwt from "jsonwebtoken";
 import type { Request, Response, NextFunction } from "express";
 import { db } from "./db.ts";
 
-const FALLBACK_JWT_SECRET = crypto.randomBytes(32).toString("hex");
-const FALLBACK_AES_KEY = crypto.randomBytes(32);
-
 function getJwtSecret(): string {
-  return process.env.JWT_SECRET_KEY && process.env.JWT_SECRET_KEY.length >= 32
-    ? process.env.JWT_SECRET_KEY
-    : FALLBACK_JWT_SECRET;
+  const secret = process.env.JWT_SECRET_KEY;
+
+  if (!secret || secret.length < 32) {
+    throw new Error(
+      "JWT_SECRET_KEY is missing or invalid. Configure a secret of at least 32 characters."
+    );
+  }
+
+  return secret;
 }
 
 function getAesKey(): Buffer {
   const raw = process.env.FERNET_ENCRYPTION_KEY;
-  if (raw && raw.length >= 32) {
-    return crypto.createHash("sha256").update(raw).digest();
+
+  if (!raw || raw.length < 32) {
+    throw new Error(
+      "FERNET_ENCRYPTION_KEY is missing or invalid. Configure a secret of at least 32 characters."
+    );
   }
-  return FALLBACK_AES_KEY;
+
+  // Preserve the existing derivation for compatibility with stored ciphertext.
+  return crypto.createHash("sha256").update(raw).digest();
+}
+
+export function assertSecurityConfig(): void {
+  getJwtSecret();
+  getAesKey();
 }
 
 export function hashPassword(password: string): string {
@@ -64,6 +77,53 @@ export function encryptSensitive(plainText: string): string {
   const encrypted = Buffer.concat([cipher.update(plainText, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
+}
+
+export function decryptSensitive(encryptedText: string): string {
+  if (!encryptedText) return "";
+
+  const parts = encryptedText.split(":");
+
+  if (parts.length !== 3) {
+    throw new Error("Invalid encrypted data format.");
+  }
+
+  const [ivHex, tagHex, encryptedHex] = parts;
+
+  if (
+    !/^[0-9a-f]+$/i.test(ivHex) ||
+    ivHex.length !== 24 ||
+    !/^[0-9a-f]+$/i.test(tagHex) ||
+    tagHex.length !== 32 ||
+    !/^(?:[0-9a-f]{2})*$/i.test(encryptedHex)
+  ) {
+    throw new Error("Invalid encrypted data format.");
+  }
+
+  try {
+    const iv = Buffer.from(ivHex, "hex");
+    const tag = Buffer.from(tagHex, "hex");
+    const encrypted = Buffer.from(encryptedHex, "hex");
+
+    const decipher = crypto.createDecipheriv(
+      "aes-256-gcm",
+      getAesKey(),
+      iv
+    );
+
+    decipher.setAuthTag(tag);
+
+    const decrypted = Buffer.concat([
+      decipher.update(encrypted),
+      decipher.final(),
+    ]);
+
+    return decrypted.toString("utf8");
+  } catch {
+    throw new Error(
+      "Unable to decrypt sensitive data. Check encryption key configuration."
+    );
+  }
 }
 
 export function stripPii(text: string, preserve: string[] = []): string {

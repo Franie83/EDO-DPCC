@@ -669,6 +669,7 @@ export default function Admin() {
                     ["SQLite / PostgreSQL Connected", securityCheck.database_connected],
                     ["Gemini AI Key Configured", securityCheck.gemini_configured],
                     ["JWT Access & Refresh Active", securityCheck.jwt_configured],
+                    ["Sensitive Data Encryption Configured", securityCheck.encryption_configured],
                     ["Rate Limiter & Headers Active", securityCheck.rate_limiter_active && securityCheck.security_headers_active],
                     ["PII Redaction Before LLM", securityCheck.pii_redaction_active],
                     ["Cloudinary Storage Configured", securityCheck.cloudinary_configured],

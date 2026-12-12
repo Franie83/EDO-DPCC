@@ -9,6 +9,8 @@ import { createServer as createViteServer } from "vite";
 import { db, initDatabase } from "./server/db.ts";
 import {
   AuthedRequest,
+  assertSecurityConfig,
+  decryptSensitive,
   encryptSensitive,
   hashPassword,
   logAudit,
@@ -23,6 +25,102 @@ import {
   verifyPassword,
   verifyToken,
 } from "./server/security.ts";
+function buildOrganisationProfileResponse(org: Record<string, unknown>) {
+  const profile = JSON.parse(
+    String(org.profile_json || "{}")
+  ) as Record<string, unknown>;
+
+  const encryptedEmail = String(org.dpo_contact_encrypted || "");
+
+  if (encryptedEmail) {
+    profile.dpo_email = decryptSensitive(encryptedEmail);
+  } else {
+    delete profile.dpo_email;
+  }
+
+  const safeOrg = { ...org };
+  delete safeOrg.dpo_contact_encrypted;
+  delete safeOrg.profile_json;
+
+  return {
+    ...safeOrg,
+    profile,
+  };
+}
+
+function prepareOrganisationProfileForStorage(
+  profileInput: unknown,
+  existingEncryptedEmail?: string | null
+) {
+  const profile =
+    profileInput &&
+    typeof profileInput === "object" &&
+    !Array.isArray(profileInput)
+      ? { ...(profileInput as Record<string, unknown>) }
+      : {};
+
+  let encryptedEmail = String(existingEncryptedEmail || "");
+
+  if (Object.prototype.hasOwnProperty.call(profile, "dpo_email")) {
+    const email = String(profile.dpo_email ?? "").trim();
+
+    encryptedEmail = email ? encryptSensitive(email) : "";
+    delete profile.dpo_email;
+  }
+
+  return {
+    profileForStorage: profile,
+    dpoEncrypted: encryptedEmail,
+  };
+}
+
+function migrateDpoEmailStorage(): void {
+  db.exec("BEGIN IMMEDIATE");
+
+  try {
+    const organisations = db.prepare(
+      "SELECT id, profile_json, dpo_contact_encrypted FROM organisations"
+    ).all() as Array<{
+      id: number;
+      profile_json: string;
+      dpo_contact_encrypted: string | null;
+    }>;
+
+    const update = db.prepare(
+      "UPDATE organisations SET profile_json = ?, dpo_contact_encrypted = ?, updated_at = datetime('now') WHERE id = ?"
+    );
+
+    for (const org of organisations) {
+      const profile = JSON.parse(
+        String(org.profile_json || "{}")
+      ) as Record<string, unknown>;
+
+      if (!Object.prototype.hasOwnProperty.call(profile, "dpo_email")) {
+        continue;
+      }
+
+      const email = String(profile.dpo_email ?? "").trim();
+      let encryptedEmail = String(org.dpo_contact_encrypted || "");
+
+      if (email) {
+        encryptedEmail = encryptSensitive(email);
+      }
+
+      delete profile.dpo_email;
+
+      update.run(
+        JSON.stringify(profile),
+        encryptedEmail,
+        org.id
+      );
+    }
+
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
 import {
   applyAssessmentFixesWithRag,
   assessPolicyWithRag,
@@ -37,7 +135,9 @@ import {
   extractTextFromPdfBuffer,
 } from "./server/pdf.ts";
 
+assertSecurityConfig();
 initDatabase();
+migrateDpoEmailStorage();
 
 const app = express();
 const PORT = 3000;
@@ -302,7 +402,23 @@ app.get("/api/auth/me", requireAuth, (req: AuthedRequest, res) => {
 
 // --- ORGANISATION ONBOARDING & RIGHT TO ERASURE ---
 app.get("/api/org/me", requireAuth, (req: AuthedRequest, res) => {
-  const orgId = req.user?.org_id || Number(req.query.org_id || 1);
+  if (req.user?.role === "super_admin") {
+    res.json({
+      org: null,
+      current_fee: null,
+      has_paid_access: true,
+    });
+    return;
+  }
+
+  const orgId = req.user?.org_id;
+
+  if (!orgId) {
+    res.status(403).json({
+      error: "No organisation is attached to this account.",
+    });
+    return;
+  }
   const org = db.prepare("SELECT * FROM organisations WHERE id = ?").get(orgId) as Record<string, unknown> | undefined;
   if (!org) {
     res.json({ org: null, has_paid_access: req.user?.role === "super_admin" });
@@ -315,8 +431,7 @@ app.get("/api/org/me", requireAuth, (req: AuthedRequest, res) => {
 
   res.json({
     org: {
-      ...org,
-      profile: JSON.parse(String(org.profile_json || "{}")),
+      ...buildOrganisationProfileResponse(org),
     },
     current_fee: currentFee,
     has_paid_access: req.user?.role === "super_admin" || orgHasPaidAccess(Number(org.id)),
@@ -352,8 +467,7 @@ app.get("/api/admin/orgs/:id/profile", requireAdmin, (req: AuthedRequest, res) =
 
   res.json({
     org: {
-      ...org,
-      profile: JSON.parse(String(org.profile_json || "{}")),
+      ...buildOrganisationProfileResponse(org),
     },
     current_fee: currentFee,
     has_paid_access: orgHasPaidAccess(id),
@@ -383,7 +497,7 @@ app.put("/api/admin/orgs/:id/profile", requireAdmin, (req: AuthedRequest, res) =
   const subjects = Number(req.body?.number_of_data_subjects ?? existing.number_of_data_subjects);
   const profileObj = req.body?.profile && typeof req.body.profile === "object" && !Array.isArray(req.body.profile)
     ? req.body.profile
-    : {};
+    : JSON.parse(String(existing.profile_json || "{}"));
 
   if (
     !name ||
@@ -401,7 +515,7 @@ app.put("/api/admin/orgs/:id/profile", requireAdmin, (req: AuthedRequest, res) =
   }
 
   const prevStaff = Number(existing.number_of_staff);
-  const dpoEncrypted = encryptSensitive(String(profileObj.dpo_email || ""));
+  const { profileForStorage, dpoEncrypted } = prepareOrganisationProfileForStorage(profileObj, existing.dpo_contact_encrypted);
 
   db.prepare(
     `UPDATE organisations
@@ -414,7 +528,7 @@ app.put("/api/admin/orgs/:id/profile", requireAdmin, (req: AuthedRequest, res) =
     rcNumber,
     sector,
     website,
-    JSON.stringify(profileObj),
+    JSON.stringify(profileForStorage),
     staff,
     subjects,
     dpoEncrypted,
@@ -455,7 +569,14 @@ app.put("/api/org/me", requireAuth, (req: AuthedRequest, res) => {
     return;
   }
   const existing = db.prepare("SELECT * FROM organisations WHERE id = ?").get(orgId) as
-    | { id: number; number_of_staff: number; fee_override_amount: number | null; fee_override_reason: string | null }
+    | {
+        id: number;
+        number_of_staff: number;
+        fee_override_amount: number | null;
+        fee_override_reason: string | null;
+        profile_json: string;
+        dpo_contact_encrypted?: string | null;
+      }
     | undefined;
   if (!existing) {
     res.status(404).json({ error: "Organisation not found." });
@@ -465,8 +586,10 @@ app.put("/api/org/me", requireAuth, (req: AuthedRequest, res) => {
   const prevStaff = existing.number_of_staff;
   const newStaff = Math.max(1, Number(req.body?.number_of_staff || prevStaff));
   const dataSubjects = Math.max(0, Number(req.body?.number_of_data_subjects || 0));
-  const profileObj = req.body?.profile || {};
-  const dpoEncrypted = encryptSensitive(String(profileObj.dpo_email || ""));
+  const profileObj = req.body?.profile && typeof req.body.profile === "object" && !Array.isArray(req.body.profile)
+    ? req.body.profile
+    : JSON.parse(String(existing.profile_json || "{}"));
+  const { profileForStorage, dpoEncrypted } = prepareOrganisationProfileForStorage(profileObj, existing.dpo_contact_encrypted);
 
   db.prepare(
     `UPDATE organisations
@@ -477,7 +600,7 @@ app.put("/api/org/me", requireAuth, (req: AuthedRequest, res) => {
     String(req.body?.rc_number || "").trim(),
     String(req.body?.sector || "").trim(),
     String(req.body?.website || "").trim(),
-    JSON.stringify(profileObj),
+    JSON.stringify(profileForStorage),
     newStaff,
     dataSubjects,
     dpoEncrypted,
@@ -2105,7 +2228,15 @@ app.get("/api/admin/orgs", requireAdmin, (_req, res) => {
        FROM organisations o ORDER BY o.created_at DESC`
     )
     .all();
-  res.json(rows);
+
+  const safeRows = rows.map((row: Record<string, unknown>) => {
+    const safeRow = { ...row };
+    delete safeRow.dpo_contact_encrypted;
+    delete safeRow.profile_json;
+    return safeRow;
+  });
+
+  res.json(safeRows);
 });
 
 app.post("/api/admin/orgs/:id/fee-override", requireAdmin, (req: AuthedRequest, res) => {
@@ -2597,7 +2728,8 @@ app.get("/api/admin/security-check", requireAdmin, (_req, res) => {
   res.json({
     database_connected: dbOk,
     gemini_configured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY"),
-    jwt_configured: true,
+    jwt_configured: Boolean(process.env.JWT_SECRET_KEY && process.env.JWT_SECRET_KEY.length >= 32),
+    encryption_configured: Boolean(process.env.FERNET_ENCRYPTION_KEY && process.env.FERNET_ENCRYPTION_KEY.length >= 32),
     cloudinary_configured: Boolean(process.env.CLOUDINARY_URL),
     paystack_configured: Boolean(process.env.PAYSTACK_SECRET_KEY),
     payment_mode: getPaymentMode(),

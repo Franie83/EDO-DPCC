@@ -176,6 +176,33 @@ export default function OrganisationProfile() {
     );
   }
 
+  if (user?.role === "super_admin" && !adminOrgId) {
+    return (
+      <WorkspaceLayout
+        breadcrumb="MCDE Administration"
+        title="Select an Organisation"
+      >
+        <div className="rounded-xl border border-[#D9EAE0] bg-white p-6">
+          <h2 className="font-display text-base font-semibold text-[#0A2E1A]">
+            Organisation selection required
+          </h2>
+          <p className="mt-2 text-sm text-[#3B5E4A]">
+            Super Admin accounts are not attached to a single organisation.
+            Open the Admin Console to select an organisation before viewing
+            or editing its compliance profile.
+          </p>
+          <button
+            type="button"
+            onClick={() => navigate("/admin")}
+            className="mt-5 rounded-lg bg-[#008751] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#006B40]"
+          >
+            Open Admin Console
+          </button>
+        </div>
+      </WorkspaceLayout>
+    );
+  }
+
   return (
     <WorkspaceLayout
       breadcrumb={adminOrgId ? "Admin / Organisations / Edit Profile" : "Workspace / Onboarding & Profile"}

@@ -127,7 +127,7 @@ export function WorkspaceLayout({
         </div>
 
         <nav className="space-y-1 px-3 py-4">
-          {navItems.map((item) => {
+          {navItems.filter((item) => !(user?.role === "super_admin" && item.to === "/organisation")).map((item) => {
             const Icon = item.icon;
             return (
               <NavLink
