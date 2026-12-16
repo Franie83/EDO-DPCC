@@ -61,3 +61,5 @@ temp/
 # Implementation scripts (kept local)
 implement-*.ps1
 add-*-reset.ps1
+
+data/*.db.pre-*

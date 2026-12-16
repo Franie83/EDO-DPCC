@@ -675,7 +675,7 @@ function seedInitialData() {
      VALUES (?, ?, ?, ?, 'published', ?, ?, ?, ?)`
   );
 
-  insertPage.run("/", "Home", "Data Protection Compliance Co-Pilot â€” Edo State MCDE", "Official NDPA 2023 compliance portal by Edo State Ministry of Communication and Digital Economy.", 1, 1, JSON.stringify(homeBlocks), JSON.stringify(homeBlocks));
+  insertPage.run("/", "Home", "Data Protection Compliance Co-Pilot — Edo State MCDE", "Official NDPA 2023 compliance portal by Edo State Ministry of Communication and Digital Economy.", 1, 1, JSON.stringify(homeBlocks), JSON.stringify(homeBlocks));
 
   const aboutBlocks = [
     {
@@ -694,7 +694,7 @@ function seedInitialData() {
       props: { title: "Live Edo State Compliance Benchmark", description: "Real-time aggregate performance across onboarded Edo organisations." },
     },
   ];
-  insertPage.run("/about-ndpa", "About NDPA", "About NDPA 2023 â€” Edo State Compliance Co-Pilot", "Overview of Nigeria Data Protection Act 2023 and NDPC GAID requirements.", 1, 2, JSON.stringify(aboutBlocks), JSON.stringify(aboutBlocks));
+  insertPage.run("/about-ndpa", "About NDPA", "About NDPA 2023 — Edo State Compliance Co-Pilot", "Overview of Nigeria Data Protection Act 2023 and NDPC GAID requirements.", 1, 2, JSON.stringify(aboutBlocks), JSON.stringify(aboutBlocks));
 
   const msmeBlocks = [
     {
@@ -713,7 +713,7 @@ function seedInitialData() {
       props: { title: "Transparent Staff-Based Compliance Pricing" },
     },
   ];
-  insertPage.run("/for-msmes", "For MSMEs", "NDPA Compliance for MSMEs â€” Edo State MCDE", "Tailored data protection tools and pricing for Edo MSMEs.", 1, 3, JSON.stringify(msmeBlocks), JSON.stringify(msmeBlocks));
+  insertPage.run("/for-msmes", "For MSMEs", "NDPA Compliance for MSMEs — Edo State MCDE", "Tailored data protection tools and pricing for Edo MSMEs.", 1, 3, JSON.stringify(msmeBlocks), JSON.stringify(msmeBlocks));
 
   const faqBlocks = [
     {
@@ -730,5 +730,5 @@ function seedInitialData() {
       },
     },
   ];
-  insertPage.run("/faq", "FAQs", "Frequently Asked Questions â€” Edo Compliance Co-Pilot", "Answers on NDPA 2023, pricing tiers, and policy generation.", 1, 4, JSON.stringify(faqBlocks), JSON.stringify(faqBlocks));
+  insertPage.run("/faq", "FAQs", "Frequently Asked Questions — Edo Compliance Co-Pilot", "Answers on NDPA 2023, pricing tiers, and policy generation.", 1, 4, JSON.stringify(faqBlocks), JSON.stringify(faqBlocks));
 }
