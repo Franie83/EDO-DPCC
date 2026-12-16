@@ -255,7 +255,7 @@ export default function GeneratePolicy() {
             onClick={() => setCheckoutOpen(true)}
             className="rounded-lg bg-[#008751] px-4 py-2 text-xs font-semibold text-white hover:bg-[#006B40]"
           >
-            {currentFee ? `Pay â‚¦${currentFee.total_amount.toLocaleString("en-NG")} to Unlock` : "Pay to Unlock"}
+            {currentFee ? `Pay ₦${currentFee.total_amount.toLocaleString("en-NG")} to Unlock` : "Pay to Unlock"}
           </button>
         </div>
       )}
@@ -281,7 +281,7 @@ export default function GeneratePolicy() {
                 >
                   <p className="text-xs font-semibold text-[#0A2E1A] truncate">{p.title}</p>
                   <p className="mt-1 text-[11px] text-[#3B5E4A]">
-                    {p.policy_type === "external" ? "External Notice" : "Internal Policy"} Â· v{p.version}
+                    {p.policy_type === "external" ? "External Notice" : "Internal Policy"} · v{p.version}
                   </p>
                 </button>
               ))
@@ -296,7 +296,7 @@ export default function GeneratePolicy() {
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#D9EAE0] pb-4">
                 <div>
                   <h2 className="font-display text-base font-semibold text-[#0A2E1A]">{selected.title}</h2>
-                  <p className="text-xs text-[#3B5E4A]">Version {selected.version} Â· Citations: {(selected.citations || []).join(" Â· ")}</p>
+                  <p className="text-xs text-[#3B5E4A]">Version {selected.version} · Citations: {(selected.citations || []).join(" · ")}</p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
