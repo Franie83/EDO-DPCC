@@ -1,4 +1,4 @@
-﻿import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, Type } from "@google/genai";
 import { db } from "./db.ts";
 import { sanitizeHtml, stripPii } from "./security.ts";
 
@@ -38,43 +38,11 @@ export async function callAIWithRetry<T>(
 }
 
 function sanitizeUnicode(text: string): string {
-  if (!text) return "";
-  let s = String(text);
-  // Step 1: Fix common mojibake patterns (UTF-8 read as Latin-1)
-  s = s
-    .replace(/Ã¢â‚¬"/g, "â€”")
-    .replace(/Ã¢â‚¬"/g, "â€“")
-    .replace(/Ã¢â‚¬â„¢/g, "â€™")
-    .replace(/Ã¢â‚¬Ëœ/g, "â€˜")
-    .replace(/Ã¢â‚¬Å“/g, "\u201C")
-    .replace(/Ã¢â‚¬/g, "\u201D")
-    .replace(/Ã¢â‚¬Â¦/g, "â€¦")
-    .replace(/Ã‚Â·/g, "Â·")
-    .replace(/Ã‚ /g, " ")
-    .replace(/Ã‚$/g, "");
-  // Step 2: Aggressive fallback â€” map remaining non-ASCII to ASCII equivalents
-  s = s.replace(/[^\x00-\x7F]/g, (ch) => {
-    const map: Record<string, string> = {
-      "â€”": "-", "â€“": "-", "â€™": "'", "â€˜": "'",
-      "â€œ": '"', "â€": '"', "â€¦": "...", "Â·": "-",
-      "â€¢": "*", "â‚¬": "EUR", "Â£": "GBP", "Â©": "(c)", "Â®": "(R)",
-      "â„¢": "(TM)", "Â°": " deg", "Ã—": "x", "Ã·": "/",
-      "Ã ": "a", "Ã¡": "a", "Ã¢": "a", "Ã£": "a", "Ã¤": "a", "Ã¥": "a",
-      "Ã¨": "e", "Ã©": "e", "Ãª": "e", "Ã«": "e",
-      "Ã¬": "i", "Ã­": "i", "Ã®": "i", "Ã¯": "i",
-      "Ã²": "o", "Ã³": "o", "Ã´": "o", "Ãµ": "o", "Ã¶": "o",
-      "Ã¹": "u", "Ãº": "u", "Ã»": "u", "Ã¼": "u",
-      "Ã±": "n", "Ã§": "c", "ÃŸ": "ss",
-      "Ã€": "A", "Ã": "A", "Ã‚": "A", "Ãƒ": "A", "Ã„": "A", "Ã…": "A",
-      "Ãˆ": "E", "Ã‰": "E", "ÃŠ": "E", "Ã‹": "E",
-      "ÃŒ": "I", "Ã": "I", "ÃŽ": "I", "Ã": "I",
-      "Ã’": "O", "Ã“": "O", "Ã”": "O", "Ã•": "O", "Ã–": "O",
-      "Ã™": "U", "Ãš": "U", "Ã›": "U", "Ãœ": "U",
-      "Ã‘": "N", "Ã‡": "C",
-    };
-    return map[ch] !== undefined ? map[ch] : "";
-  });
-  return s;
+  if (text == null) return "";
+
+  return String(text)
+    .normalize("NFC")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
 }
 
 function computeClauseComparisonsFromGaps(gaps: any[]): Array<{ ndpa_requirement: string; your_policy: string; recommendation: string }> {
@@ -368,7 +336,7 @@ Requirements:
 - Output clean semantic HTML using ONLY <h2>, <h3>, <p>, <ul>, <li>, <strong>, <table>, <thead>, <tbody>, <tr>, <th>, <td>. Do NOT wrap in markdown code fences.
 - Personalise every section to the Organisation Profile (no generic placeholders like [Company Name]).
 - Cite exact NDPA/GAID sections inline in brackets, e.g., [NDPA Sec 25(1)], [NDPA Sec 40], [NDPA Sec 43].
-- Include a closing governance notice: "An Initiative of Edo State Ministry of Communication and Digital Economy Ã¢â‚¬â€ Powered by Edo State Government."
+- Include a closing governance notice: "An Initiative of Edo State Ministry of Communication and Digital Economy — Powered by Edo State Government."
 
 ${requiredSections}
 

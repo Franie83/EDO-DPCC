@@ -220,7 +220,7 @@ function calculateFee(staffCount: number, feeItemId: number, overrideAmount: num
     vat,
     total_amount,
     currency: "NGN",
-    breakdown: `Base: Ã¢â€šÂ¦${amount.toLocaleString("en-NG")} (${tierMatched}) + VAT (7.5%): Ã¢â€šÂ¦${vat.toLocaleString("en-NG")}`,
+    breakdown: `Base: ₦${amount.toLocaleString("en-NG")} (${tierMatched}) + VAT (7.5%): ₦${vat.toLocaleString("en-NG")}`,
   };
 }
 
@@ -616,7 +616,7 @@ app.put("/api/org/me", requireAuth, (req: AuthedRequest, res) => {
   res.json({
     updated: true,
     staff_changed_message: staffFeeChanged
-      ? `Your staff count changed (${prevStaff} Ã¢â€ â€™ ${newStaff}), your fee updated from Ã¢â€šÂ¦${prevFee.amount.toLocaleString("en-NG")} to Ã¢â€šÂ¦${newFee.amount.toLocaleString("en-NG")} for your next checkout.`
+      ? `Your staff count changed (${prevStaff} → ${newStaff}), your fee updated from ₦${prevFee.amount.toLocaleString("en-NG")} to ₦${newFee.amount.toLocaleString("en-NG")} for your next checkout.`
       : null,
     current_fee: newFee,
   });
@@ -683,8 +683,8 @@ async function handlePolicyGeneration(req: AuthedRequest, res: express.Response,
     const version = (latest?.v || 0) + 1;
     const title =
       policyType === "external"
-        ? `External Privacy Policy Ã¢â‚¬â€ ${org.name}`
-        : `Internal Data Protection Policy Ã¢â‚¬â€ ${org.name}`;
+        ? `External Privacy Policy — ${org.name}`
+        : `Internal Data Protection Policy — ${org.name}`;
 
     const cloudPdf = `https://res.cloudinary.com/edo-mcde/raw/authenticated/copilot/policies/${orgId}/${policyType}_v${version}.pdf`;
     const cloudDocx = `https://res.cloudinary.com/edo-mcde/raw/authenticated/copilot/policies/${orgId}/${policyType}_v${version}.docx`;
@@ -1540,7 +1540,7 @@ app.post("/api/payments/initialize", requireAuth, async (req: AuthedRequest, res
     return;
   }
 
-  // Always recalculate server-side Ã¢â‚¬â€ never trust frontend totals
+  // Always recalculate server-side — never trust frontend totals
   const calc = calculateFee(org.number_of_staff, feeItemId, org.fee_override_amount, org.fee_override_reason);
   if (!calc) {
     res.status(404).json({ error: "Fee item not found." });
@@ -3343,7 +3343,7 @@ app.post("/api/admin/source-docs", requireAdmin, uploadDocs.single("file"), asyn
       .run(title, docType, cloudUrl, publicId, version, req.user!.id);
     const docId = Number(ins.lastInsertRowid);
 
-        // Enhanced chunker â€” mirrors Flask's app/services/rag.py logic
+        // Enhanced chunker — mirrors Flask's app/services/rag.py logic
     // Handles: PART I/IV, Section 24, Article 5, Chapter 2, numbered headings, §
     const headingRegex = /^[ \t]*(?:(?:PART|Part)\s+(?:[IVXLCDM]+|\d+)|(?:SECTION|Section|§)\s+\d+[A-Za-z]?|(?:ARTICLE|Article)\s+(?:\d+|[IVXLCDM]+)|(?:CHAPTER|Chapter)\s+\d+|\d{1,3}\.\s+[A-Z][a-z])/m;
     
@@ -3365,7 +3365,7 @@ app.post("/api/admin/source-docs", requireAdmin, uploadDocs.single("file"), asyn
         if (body.length > 20) segments.push(body);
       }
     } else {
-      // Paragraph fallback â€” split on blank lines, accumulate to 1500 chars
+      // Paragraph fallback — split on blank lines, accumulate to 1500 chars
       const paragraphs = rawText.split(/\n\s*\n/).filter((p) => p.trim().length > 0);
       let buffer: string[] = [];
       let bufLen = 0;

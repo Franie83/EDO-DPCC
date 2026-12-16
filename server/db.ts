@@ -519,7 +519,7 @@ function seedInitialData() {
      VALUES (?, 'external', ?, ?, ?, 1, 'final')`
   ).run(
     Number(org1.lastInsertRowid),
-    "External Privacy Policy â€” Benin Digital Ventures Ltd",
+    "External Privacy Policy — Benin Digital Ventures Ltd",
     `<h2>1. Who We Are</h2><p>Benin Digital Ventures Ltd (RC-1849201), headquartered at 14 Sapele Road, Benin City, Edo State, acts as both a Data Controller and Data Processor under the Nigeria Data Protection Act (NDPA) 2023 [NDPA Section 24(1)-(3)].</p><h2>2. Data Protection Officer (DPO)</h2><p>Our designated Data Protection Officer is Osagie Ighodaro, reachable at dpo@benintech.ng or +2348030001122 [NDPA Section 32].</p><h2>3. Personal Data We Collect & Lawful Bases</h2><p>We collect Name, Email, Phone, BVN, NIN, Financial, and Location data strictly for KYC verification, wallet settlements, and regulatory reporting pursuant to contract performance and legal obligations [NDPA Section 25(1)-(2), NDPA Section 27].</p><h2>4. Cross-Border Data Transfers</h2><p>Data hosted in EU cloud infrastructure is safeguarded via NDPC-approved Standard Contractual Clauses [NDPA Section 41-43].</p><h2>5. Your Rights & NDPC Complaint Channel</h2><p>You may request access, rectification, erasure, portability, or withdraw consent within 30 days [NDPA Section 34-38], or escalate concerns to the Nigeria Data Protection Commission (NDPC).</p>`,
     JSON.stringify(["NDPA Section 24(1)-(3)", "NDPA Section 25(1)-(2)", "NDPA Section 27", "NDPA Section 32", "NDPA Section 34-38", "NDPA Section 41-43"])
   );

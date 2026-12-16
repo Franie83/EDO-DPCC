@@ -1,29 +1,16 @@
-﻿import zlib from "node:zlib";
+import zlib from "node:zlib";
 import PDFDocument from "pdfkit";
+import { existsSync } from "node:fs";
+import path from "node:path";
 
 function sanitizeText(text: string): string {
-  if (!text) return "";
-  let s = String(text);
-  // Aggressively strip any residual mojibake and non-ASCII
-  s = s
-    .replace(/Â·/g, "-")
-    .replace(/Â/g, "")
-    .replace(/â€"/g, "-")
-    .replace(/â€"/g, "-")
-    .replace(/â€™/g, "'")
-    .replace(/â€˜/g, "'")
-    .replace(/â€œ/g, '"')
-    .replace(/â€/g, '"')
-    .replace(/â€¦/g, "...")
-    .replace(/"/g, "")
-    .replace(/[""]/g, "-")
-    .replace(/·/g, "-")
-    .replace(/\u00A0/g, " ");
-  // Final fallback: replace ALL remaining non-ASCII with hyphen
-  s = s.replace(/[^\x00-\x7F]/g, "-");
-  // Clean up double hyphens and stray characters
-  s = s.replace(/-+/g, "-").replace(/-\s/g, "- ").replace(/\s-/g, " -");
-  return s;
+  if (text == null) return "";
+
+  return String(text)
+    .normalize("NFC")
+    .replace(/\u00A0/g, " ")
+    .replace(/\u00AD/g, "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
 }
 
 // Original sanitizeTitle calls sanitizeText
@@ -35,6 +22,34 @@ function sanitizeTitle(title: string): string {
 }
 
 import { Document, Packer, Paragraph, HeadingLevel, TextRun } from "docx";
+
+// Resolve fonts from the project root by default.
+// Linux deployments may override this with EDO_PDF_FONT_DIR.
+const PDF_FONT_DIR =
+  process.env.EDO_PDF_FONT_DIR ||
+  path.join(process.cwd(), "server", "assets", "fonts");
+
+const PDF_FONT_REGULAR = path.join(PDF_FONT_DIR, "DejaVuSans.ttf");
+const PDF_FONT_BOLD = path.join(PDF_FONT_DIR, "DejaVuSans-Bold.ttf");
+
+function registerPdfUnicodeFont(doc: PDFKit.PDFDocument): void {
+  if (!existsSync(PDF_FONT_REGULAR)) {
+    throw new Error(
+      `PDF Unicode font not found: ${PDF_FONT_REGULAR}. ` +
+      "Ensure server/assets/fonts is included in the deployment."
+    );
+  }
+
+  if (!existsSync(PDF_FONT_BOLD)) {
+    throw new Error(
+      `PDF bold Unicode font not found: ${PDF_FONT_BOLD}.`
+    );
+  }
+
+  doc.registerFont("Unicode", PDF_FONT_REGULAR);
+  doc.registerFont("Unicode-Bold", PDF_FONT_BOLD);
+  doc.font("Unicode");
+}
 
 export async function extractTextFromPdfBuffer(buffer: Buffer): Promise<string> {
   // Use Python's PyMuPDF via subprocess — guaranteed to extract page text correctly.
@@ -56,8 +71,7 @@ sys.stdout.buffer.write(text.encode("utf-8"))
 doc.close()
 `;
 
-  const pythonExe = process.env.PYTHON_EXE
-    || "C:\\Users\\EDSG-JOOPSA\\Documents\\edo-state-data-protection-compliance-co-pilot-v2\\backend\\venv\\Scripts\\python.exe";
+  const pythonExe = process.env.PYTHON_EXE || "python3";
 
   try {
     const { stdout } = await execFileAsync(pythonExe, ["-c", pyScript, tmpPath], {
@@ -74,17 +88,66 @@ doc.close()
   }
 }
 
+function decodeHtmlEntities(text: string): string {
+  const namedEntities: Record<string, string> = {
+    amp: "&",
+    lt: "<",
+    gt: ">",
+    quot: '"',
+    apos: "'",
+    nbsp: " ",
+    ndash: "\u2013",
+    mdash: "\u2014",
+    lsquo: "\u2018",
+    rsquo: "\u2019",
+    ldquo: "\u201C",
+    rdquo: "\u201D",
+    hellip: "\u2026",
+    bull: "\u2022",
+    copy: "\u00A9",
+    reg: "\u00AE",
+    trade: "\u2122",
+    pound: "\u00A3",
+    euro: "\u20AC",
+    cent: "\u00A2"
+  };
+
+  return text.replace(
+    /&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]+);/gi,
+    (entity, code: string) => {
+      if (code[0] === "#") {
+        const hex = code[1]?.toLowerCase() === "x";
+        const value = Number.parseInt(code.slice(hex ? 2 : 1), hex ? 16 : 10);
+
+        if (
+          !Number.isInteger(value) ||
+          value <= 0 ||
+          value > 0x10FFFF ||
+          (value >= 0xD800 && value <= 0xDFFF)
+        ) {
+          return "\uFFFD";
+        }
+
+        try {
+          return String.fromCodePoint(value);
+        } catch {
+          return "\uFFFD";
+        }
+      }
+
+      return namedEntities[code.toLowerCase()] ?? entity;
+    }
+  );
+}
+
 function stripHtmlLines(html: string): string[] {
   return (html || "")
     .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(p|h1|h2|h3|h4|li|tr|div)>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&nbsp;/g, " ")
+    .replace(/<\/(p|h1|h2|h3|h4|h5|h6|li|tr|div|section)>/gi, "\n")
+    .replace(/<[^>]*>/g, "")
+    .replace(/\r\n?/g, "\n")
     .split("\n")
-    .map((l) => l.trim())
+    .map((line) => decodeHtmlEntities(line).trim())
     .filter(Boolean);
 }
 
@@ -93,6 +156,7 @@ function stripHtmlLines(html: string): string[] {
 export function buildPolicyPdfBuffer(title: string, orgName: string, contentHtml: string, version: number): Promise<Buffer> {
   return new Promise((resolve) => {
     const doc = new PDFDocument({ margin: 50, size: "A4" });
+    registerPdfUnicodeFont(doc);
     const chunks: Buffer[] = [];
     doc.on("data", (c) => chunks.push(c));
     doc.on("end", () => resolve(Buffer.concat(chunks)));
@@ -113,7 +177,7 @@ export function buildPolicyPdfBuffer(title: string, orgName: string, contentHtml
     }
 
     doc.moveDown(1.5);
-    doc.fillColor("#3B5E4A").fontSize(8.5).text("Powered by Edo State Government Â- NDPA 2023 & NDPC GAID Compliance Co-Pilot", { align: "center" });
+    doc.fillColor("#3B5E4A").fontSize(8.5).text("Powered by Edo State Government \u2014 NDPA 2023 & NDPC GAID Compliance Co-Pilot", { align: "center" });
     doc.end();
   });
 }
@@ -155,6 +219,7 @@ export function buildAssessmentReportPdfBuffer(
 ): Promise<Buffer> {
   return new Promise((resolve) => {
     const doc = new PDFDocument({ margin: 45, size: "A4" });
+    registerPdfUnicodeFont(doc);
     const chunks: Buffer[] = [];
     doc.on("data", (c) => chunks.push(c));
     doc.on("end", () => resolve(Buffer.concat(chunks)));
@@ -233,6 +298,7 @@ export function buildReceiptPdfBuffer(
 ): Promise<Buffer> {
   return new Promise((resolve) => {
     const doc = new PDFDocument({ margin: 50, size: "A4" });
+    registerPdfUnicodeFont(doc);
     const chunks: Buffer[] = [];
     doc.on("data", (c) => chunks.push(c));
     doc.on("end", () => resolve(Buffer.concat(chunks)));
